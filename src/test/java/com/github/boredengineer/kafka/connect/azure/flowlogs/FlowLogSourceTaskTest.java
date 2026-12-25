@@ -1,0 +1,273 @@
+package com.github.boredengineer.kafka.connect.azure.flowlogs;
+
+import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.clients.consumer.MockConsumer;
+import org.apache.kafka.clients.consumer.OffsetAndMetadata;
+import org.apache.kafka.clients.consumer.OffsetResetStrategy;
+import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.config.ConfigException;
+import org.apache.kafka.common.errors.SaslAuthenticationException;
+import org.apache.kafka.connect.errors.ConnectException;
+import org.apache.kafka.connect.source.SourceRecord;
+import org.apache.kafka.connect.source.SourceTaskContext;
+import org.apache.kafka.connect.storage.OffsetStorageReader;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
+class FlowLogSourceTaskTest {
+
+    private static final TopicPartition PARTITION = new TopicPartition("hub", 3);
+
+    static final String BASE = "https://acct.blob.core.windows.net/insights-logs-flowlogflowevent/";
+    static final String PATH = "flowLogResourceID=/S_RG/NW_FL/y=2026/m=12/d=24/h=21/m=00/macAddress=0022/PT1H.json";
+    static final String URL = BASE + PATH;
+    static final BlobRef BLOB = BlobRef.parse(URL);
+
+    private final FakeBlobStore store = new FakeBlobStore();
+    private final Map<Map<String, ?>, Map<String, Object>> committed = new HashMap<>();
+    private MockConsumer<byte[], byte[]> eventHub;
+    private long nextOffset;
+    private FlowLogSourceTask task;
+
+    static Map<String, String> config(String... overrides) {
+        Map<String, String> props = new HashMap<>(Map.of(
+                "topic", "flows",
+                "eventhub.namespace", "ns.servicebus.windows.net",
+                "eventhub.name", "hub",
+                "eventhub.group.id", "group",
+                "task.eventhub.partitions", "3"));
+        for (int i = 0; i < overrides.length; i += 2) props.put(overrides[i], overrides[i + 1]);
+        return props;
+    }
+
+    @BeforeEach
+    void start() {
+        start(config());
+    }
+
+    private void start(Map<String, String> props) {
+        nextOffset = 0;
+        eventHub = new MockConsumer<>(OffsetResetStrategy.EARLIEST);
+        eventHub.updateBeginningOffsets(Map.of(PARTITION, 0L));
+        task = new FlowLogSourceTask();
+        task.initialize(new SourceTaskContext() {
+            @Override
+            public Map<String, String> configs() {
+                return props;
+            }
+
+            @Override
+            public OffsetStorageReader offsetStorageReader() {
+                return new OffsetStorageReader() {
+                    @Override
+                    public <T> Map<String, Object> offset(Map<String, T> partition) {
+                        return committed.get(partition);
+                    }
+
+                    @Override
+                    public <T> Map<Map<String, T>, Map<String, Object>> offsets(Collection<Map<String, T>> partitions) {
+                        Map<Map<String, T>, Map<String, Object>> result = new HashMap<>();
+                        for (Map<String, T> partition : partitions) result.put(partition, committed.get(partition));
+                        return result;
+                    }
+                };
+            }
+        });
+        task.start(new FlowLogSourceConfig(props), eventHub, store);
+    }
+
+    @AfterEach
+    void stop() {
+        task.stop();
+    }
+
+    private void restart(String... overrides) {
+        task.stop();
+        start(config(overrides));
+    }
+
+    private static String record(int n) {
+        return "{\"time\":\"2026-12-24T21:0" + n + ":00.5Z\",\"n\":" + n + "}";
+    }
+
+    private void event(String url, long length) {
+        message("[{\"specversion\":\"1.0\",\"type\":\"Microsoft.Storage.BlobCreated\",\"data\":"
+                + "{\"api\":\"PutBlockList\",\"url\":\"" + url + "\",\"contentLength\":" + length + "}}]");
+    }
+
+    private void message(String value) {
+        eventHub.addRecord(new ConsumerRecord<>("hub", 3, nextOffset++, null, value.getBytes(StandardCharsets.UTF_8)));
+    }
+
+    /** How many messages the task considers finished. */
+    private long finished() {
+        task.commit(true);
+        OffsetAndMetadata offset = eventHub.committed(Set.of(PARTITION)).get(PARTITION);
+        return offset == null ? 0 : offset.offset();
+    }
+
+    /** Polls until an event batch was handled. */
+    private List<SourceRecord> poll() throws InterruptedException {
+        List<SourceRecord> records = task.poll();
+        return records == null ? List.of() : records;
+    }
+
+    private void deliver(List<SourceRecord> records) {
+        for (SourceRecord record : records) {
+            committed.put(record.sourcePartition(), new HashMap<>(record.sourceOffset()));
+            task.commitRecord(record, null);
+        }
+    }
+
+    private static List<Object> values(List<SourceRecord> records) {
+        return new ArrayList<>(records.stream().map(SourceRecord::value).toList());
+    }
+
+    @Test
+    void emitsOneRecordPerFlowLogRecord() throws Exception {
+        event(URL, store.commitRecords(BLOB, List.of(record(1), record(2))));
+        List<SourceRecord> records = poll();
+        assertEquals(List.of(record(1), record(2)), values(records));
+
+        SourceRecord first = records.get(0);
+        assertEquals("flows", first.topic());
+        assertEquals("flowLogResourceID=/S_RG/NW_FL/macAddress=0022/PT1H.json", first.key());
+        assertEquals(Instant.parse("2026-12-24T21:01:00.5Z").toEpochMilli(), first.timestamp());
+        assertEquals("acct", first.headers().lastWithName(FlowLogSourceTask.HEADER_ACCOUNT).value());
+        assertEquals(PATH, first.headers().lastWithName(FlowLogSourceTask.HEADER_BLOB).value());
+        assertEquals(12L, first.headers().lastWithName(FlowLogSourceTask.HEADER_OFFSET).value());
+
+        event(URL, store.commitRecords(BLOB, List.of(record(1), record(2), record(3))));
+        assertEquals(List.of(record(3)), values(poll()));
+    }
+
+    @Test
+    void finishesEventsOnlyOnceEverythingWasDelivered() throws Exception {
+        long length = store.commitRecords(BLOB, List.of(record(1), record(2)));
+        event(URL, length);
+        List<SourceRecord> records = poll();
+        // A duplicate event while the records are still in flight must not be finished early either.
+        event(URL, length);
+        assertEquals(List.of(), poll());
+        assertEquals(1, store.reads, "the duplicate needs no storage request");
+        deliver(records.subList(0, 1));
+        assertEquals(0, finished());
+        deliver(records.subList(1, 2));
+        assertEquals(2, finished());
+    }
+
+    @Test
+    void neverCommitsPastAnUnfinishedEvent() throws Exception {
+        BlobRef other = BlobRef.parse(URL.replace("0022", "0033"));
+        message("not json");
+        event(URL, store.commitRecords(BLOB, List.of(record(1))));
+        List<SourceRecord> first = poll();
+        event(other.url(), store.commitRecords(other, List.of(record(2))));
+        List<SourceRecord> second = poll();
+        deliver(second);
+        assertEquals(1, finished());
+        deliver(first);
+        assertEquals(3, finished());
+    }
+
+    @Test
+    void resumesFromTheCommittedOffsetAfterACrash() throws Exception {
+        long length = store.commitRecords(BLOB, List.of(record(1), record(2), record(3)));
+        event(URL, length);
+        deliver(poll().subList(0, 1));
+        restart();
+        event(URL, length);
+        assertEquals(List.of(record(2), record(3)), values(poll()));
+    }
+
+    @Test
+    void toleratesLateAndCoalescedEvents() throws Exception {
+        long first = store.commitRecords(BLOB, List.of(record(1)));
+        long second = store.commitRecords(BLOB, List.of(record(1), record(2)));
+        event(URL, second);
+        deliver(poll());
+        event(URL, first);
+        assertEquals(List.of(), poll());
+        assertEquals(2, finished());
+    }
+
+    @Test
+    void readsLargeBacklogBeforeFinishingTheEvent() throws Exception {
+        restart("read.max.bytes", "1024");
+        List<String> expected = new ArrayList<>();
+        for (int i = 0; i < 40; i++) expected.add("{\"n\":" + i + ",\"pad\":\"" + "x".repeat(100) + "\"}");
+        event(URL, store.commitRecords(BLOB, expected));
+        List<Object> actual = new ArrayList<>();
+        while (actual.size() < expected.size()) {
+            assertEquals(0, finished());
+            List<SourceRecord> records = poll();
+            assertFalse(records.isEmpty());
+            deliver(records);
+            actual.addAll(values(records));
+        }
+        assertEquals(expected, actual);
+        poll();
+        assertEquals(1, finished());
+    }
+
+    @Test
+    void ignoresUnrelatedEvents() throws Exception {
+        event("https://acct.blob.core.windows.net/other/PT1H.json", 10);
+        event("https://acct.blob.core.windows.net.evil.example/insights-logs-flowlogflowevent/x", 10);
+        event(BASE.replace("https", "http") + "x", 10);
+        event("https://a.blob.core.windows.net@evil.example/insights-logs-flowlogflowevent/x", 10);
+        event("::", 10);
+        message("[]");
+        message("not json");
+        assertEquals(List.of(), poll());
+        assertEquals(7, finished());
+    }
+
+    @Test
+    void skipsBlobsThatCanNeverBeRead() throws Exception {
+        event(URL, 10);
+        assertEquals(List.of(), poll());
+        event(URL, store.commit(BLOB, "not a flow log"));
+        assertEquals(List.of(), poll());
+        assertEquals(2, finished());
+    }
+
+    @Test
+    void retriesWhenStorageIsDown() throws Exception {
+        restart("read.retry.ms", "100");
+        event(URL, store.commitRecords(BLOB, List.of(record(1))));
+        store.failure = new IllegalStateException("storage is down");
+        assertEquals(List.of(), poll());
+        assertEquals(0, finished());
+        store.failure = null;
+        Thread.sleep(150);
+        assertEquals(List.of(record(1)), values(poll()));
+    }
+
+    @Test
+    void failsWhenEventHubsRefusesAccess() {
+        eventHub.setPollException(new SaslAuthenticationException("denied"));
+        assertThrows(ConnectException.class, () -> task.poll());
+    }
+
+    @Test
+    void validatesConfiguration() {
+        assertThrows(ConfigException.class, () -> new FlowLogSourceConfig(config("azure.client.secret", "x")));
+        assertThrows(ConfigException.class, () -> new FlowLogSourceConfig(
+                config("storage.account.key", "x", "storage.sas.token", "y")));
+    }
+}

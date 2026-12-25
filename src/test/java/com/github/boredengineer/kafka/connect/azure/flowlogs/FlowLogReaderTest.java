@@ -1,0 +1,99 @@
+package com.github.boredengineer.kafka.connect.azure.flowlogs;
+
+import org.junit.jupiter.api.Test;
+
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class FlowLogReaderTest {
+
+    private static final BlobRef BLOB = BlobRef.parse("https://acct.blob.core.windows.net/c/PT1H.json");
+    private static final String A = "{\"n\":1,\"s\":\"]}{\\\"\\\\\"}";
+    private static final String B = "{\"n\":2,\"x\":[{\"é\":\"ü\"}]}";
+    private static final String C = "{\"n\":3}";
+
+    private final FakeBlobStore store = new FakeBlobStore();
+    private final FlowLogReader reader = new FlowLogReader(store, 1 << 20);
+
+    private static List<String> text(FlowLogReader.ReadResult result) {
+        return result.records().stream()
+                .map(r -> new String(r.buffer(), r.offset(), r.length(), StandardCharsets.UTF_8)).toList();
+    }
+
+    @Test
+    void readsOnlyWhatIsNew() {
+        store.commitRecords(BLOB, List.of());
+        FlowLogReader.ReadResult empty = reader.read(BLOB, BlobPosition.START);
+        assertEquals(List.of(), text(empty));
+
+        store.commitRecords(BLOB, List.of(A));
+        FlowLogReader.ReadResult first = reader.read(BLOB, empty.next());
+        assertEquals(List.of(A), text(first));
+
+        store.commitRecords(BLOB, List.of(A, B, C));
+        assertEquals(List.of(B, C), text(reader.read(BLOB, first.next())));
+    }
+
+    @Test
+    void resumesAfterAnyRecordThroughAStoredOffset() {
+        store.commitRecords(BLOB, List.of(A, B, C));
+        FlowLogReader.FlowLogRecord first = reader.read(BLOB, BlobPosition.START).records().get(0);
+        BlobPosition restored = BlobPosition.fromOffset(first.after().toOffset());
+        assertEquals(List.of(B, C), text(reader.read(BLOB, restored)));
+    }
+
+    @Test
+    void splitsLargeReadsButNeverRecords() {
+        List<String> expected = new ArrayList<>();
+        for (int i = 0; i < 50; i++) expected.add("{\"n\":\"" + "x".repeat(i * 7) + "\"}");
+        store.commitRecords(BLOB, expected);
+        for (int maxBytes : new int[] {1, 13, 64, 1000}) {
+            FlowLogReader small = new FlowLogReader(store, maxBytes);
+            List<String> actual = new ArrayList<>();
+            BlobPosition position = BlobPosition.START;
+            FlowLogReader.ReadResult result;
+            do {
+                result = small.read(BLOB, position);
+                actual.addAll(text(result));
+                position = result.next();
+            } while (result.more());
+            assertEquals(expected, actual, "maxBytes=" + maxBytes);
+        }
+    }
+
+    @Test
+    void startsOverWhenTheBlobWasReplaced() {
+        store.commitRecords(BLOB, List.of(A, B));
+        BlobPosition position = reader.read(BLOB, BlobPosition.START).next();
+        store.commitRecords(BLOB, List.of(C));
+        assertEquals(List.of(C), text(reader.read(BLOB, position)));
+    }
+
+    @Test
+    void retriesWhenTheBlobGrowsDuringARead() {
+        store.commitRecords(BLOB, List.of(A));
+        AtomicInteger calls = new AtomicInteger();
+        store.beforeRead = () -> {
+            if (calls.getAndIncrement() == 0) store.commitRecords(BLOB, List.of(A, B));
+        };
+        FlowLogReader.ReadResult result = reader.read(BLOB, BlobPosition.START);
+        assertEquals(List.of(A, B), text(result));
+        assertFalse(result.more());
+        assertEquals(2, calls.get());
+    }
+
+    @Test
+    void rejectsOtherContent() {
+        store.commit(BLOB, "hello");
+        assertThrows(FlowLogFormatException.class, () -> reader.read(BLOB, BlobPosition.START));
+        assertTrue(assertThrows(FlowLogFormatException.class, () -> FlowLogParser.parse("{\"records\":[1]}"
+                .getBytes(StandardCharsets.UTF_8), 0)).getMessage().contains("offset 12"));
+    }
+}

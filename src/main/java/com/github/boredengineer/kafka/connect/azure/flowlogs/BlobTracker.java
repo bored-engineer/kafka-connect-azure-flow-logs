@@ -1,0 +1,105 @@
+package com.github.boredengineer.kafka.connect.azure.flowlogs;
+
+import com.github.boredengineer.kafka.connect.azure.flowlogs.BlobEvent.Position;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeSet;
+
+/**
+ * Tracks how far each blob has been read, and up to where the event hub's partitions may be committed.
+ *
+ * <p>An event only says "this blob grew", so several events may be satisfied by a single read. An event is
+ * finished once its blob has been read to the end <em>and</em> every record emitted from that blob has
+ * been delivered to Kafka. A partition is committed up to its first unfinished event, so that a crash
+ * causes the event to be read again and the blob to be resumed from its last committed source offset.
+ *
+ * <p>Thread-safe: records are confirmed from the Kafka producer's callback thread.
+ */
+final class BlobTracker {
+
+    private static final class State {
+        BlobPosition position;
+        final List<Position> events = new ArrayList<>();
+        int undelivered;
+        boolean unread;
+        long lastUsed;
+    }
+
+    private final Map<BlobRef, State> blobs = new HashMap<>();
+    private final TreeSet<Position> unfinished = new TreeSet<>();
+    /** By partition, the offset after the last message that was consumed. */
+    private final Map<Integer, Long> consumed = new HashMap<>();
+
+    synchronized boolean knows(BlobRef blob) {
+        return blobs.containsKey(blob);
+    }
+
+    /** Starts tracking a blob from its last committed position. */
+    synchronized void track(BlobRef blob, BlobPosition position, long now) {
+        State state = new State();
+        state.position = position;
+        state.lastUsed = now;
+        blobs.putIfAbsent(blob, state);
+    }
+
+    synchronized BlobPosition position(BlobRef blob) {
+        return blobs.get(blob).position;
+    }
+
+    /** Registers an event for a tracked blob. {@code unread} is whether the blob needs to be read for it. */
+    synchronized void received(BlobRef blob, Position event, boolean unread, long now) {
+        State state = blobs.get(blob);
+        state.events.add(event);
+        unfinished.add(event);
+        state.unread |= unread;
+        state.lastUsed = now;
+        settle(state);
+    }
+
+    /** Notes that a message was consumed. To be called after its events were passed to {@link #received}. */
+    synchronized void consumed(int partition, long offset) {
+        consumed.put(partition, offset + 1);
+    }
+
+    /** Records the outcome of a read. {@code more} is whether the blob still has unread bytes. */
+    synchronized void read(BlobRef blob, BlobPosition position, int records, boolean more) {
+        State state = blobs.get(blob);
+        state.position = position;
+        state.undelivered += records;
+        state.unread = more;
+        settle(state);
+    }
+
+    /** One record of the blob was delivered to Kafka (or deliberately dropped by the worker). */
+    synchronized void delivered(BlobRef blob) {
+        State state = blobs.get(blob);
+        state.undelivered--;
+        settle(state);
+    }
+
+    private void settle(State state) {
+        if (state.undelivered == 0 && !state.unread) {
+            state.events.forEach(unfinished::remove);
+            state.events.clear();
+        }
+    }
+
+    /** By partition, the offset to resume from after a restart. */
+    synchronized Map<Integer, Long> committable() {
+        Map<Integer, Long> offsets = new HashMap<>(consumed);
+        offsets.replaceAll((partition, next) -> {
+            Position first = unfinished.ceiling(new Position(partition, 0, 0));
+            return first != null && first.partition() == partition ? first.offset() : next;
+        });
+        return offsets;
+    }
+
+    /** Drops idle blobs. If one is seen again its position is reloaded from the committed source offset. */
+    synchronized void evictIdleSince(long cutoff) {
+        blobs.values().removeIf(state ->
+                state.lastUsed < cutoff && state.undelivered == 0 && !state.unread && state.events.isEmpty());
+    }
+}

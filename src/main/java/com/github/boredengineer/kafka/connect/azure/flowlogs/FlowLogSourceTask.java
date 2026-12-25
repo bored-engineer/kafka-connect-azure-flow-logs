@@ -1,0 +1,343 @@
+package com.github.boredengineer.kafka.connect.azure.flowlogs;
+
+import com.azure.core.exception.ClientAuthenticationException;
+import com.azure.core.exception.HttpResponseException;
+import com.fasterxml.jackson.core.JsonFactory;
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.core.JsonToken;
+import org.apache.kafka.clients.consumer.Consumer;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.clients.consumer.ConsumerRecords;
+import org.apache.kafka.clients.consumer.OffsetAndMetadata;
+import org.apache.kafka.clients.producer.RecordMetadata;
+import org.apache.kafka.common.KafkaException;
+import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.connect.data.Schema;
+import org.apache.kafka.connect.errors.ConnectException;
+import org.apache.kafka.connect.errors.RetriableException;
+import org.apache.kafka.connect.header.ConnectHeaders;
+import org.apache.kafka.connect.source.SourceRecord;
+import org.apache.kafka.connect.source.SourceTask;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.time.OffsetDateTime;
+import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.ThreadFactory;
+import java.util.regex.Pattern;
+
+/** Consumes blob events, reads the newly committed bytes of each blob and emits one record per flow log record. */
+public class FlowLogSourceTask extends SourceTask {
+
+    private static final Logger log = LoggerFactory.getLogger(FlowLogSourceTask.class);
+
+    static final String HEADER_ACCOUNT = "azure.storage.account";
+    static final String HEADER_CONTAINER = "azure.storage.container";
+    static final String HEADER_BLOB = "azure.storage.blob";
+    static final String HEADER_OFFSET = "azure.storage.blob.offset";
+
+    /** Length of the {@code ]}} block that closes a flow log blob. */
+    private static final int FOOTER_LENGTH = 2;
+    /** Bounds how long poll() blocks, so that the task reacts promptly to being stopped or paused. */
+    private static final long POLL_WAIT_MS = 1_000;
+    private static final long COMMIT_INTERVAL_MS = 5_000;
+    private static final Duration COMMIT_TIMEOUT = Duration.ofSeconds(4);
+    /** Flow log blobs roll over hourly, after which they are never written to again. */
+    private static final long IDLE_BLOB_MS = Duration.ofHours(2).toMillis();
+
+    private static final JsonFactory JSON = new JsonFactory();
+    private static final Pattern HOUR_PATH = Pattern.compile("/y=\\d+/m=\\d+/d=\\d+/h=\\d+/m=\\d+(?=/)");
+
+    private FlowLogSourceConfig config;
+    private String topic;
+    private Set<String> containers;
+    private Consumer<byte[], byte[]> consumer;
+    private BlobStore store;
+    private FlowLogReader reader;
+    private ExecutorService readers;
+
+    private final BlobTracker tracker = new BlobTracker();
+    /** Blobs with bytes left to read, in the order to read them, and the time from which to do so. */
+    private final Map<BlobRef, Long> unread = new LinkedHashMap<>();
+    /** Which blob each undelivered record came from. By identity, as records may be equal. */
+    private final Map<SourceRecord, BlobRef> inFlight = Collections.synchronizedMap(new IdentityHashMap<>());
+
+    private Map<Integer, Long> committed = Map.of();
+    private long lastCommit;
+
+    @Override
+    public String version() {
+        return FlowLogSourceConnector.implementationVersion();
+    }
+
+    @Override
+    public void start(Map<String, String> props) {
+        FlowLogSourceConfig config = new FlowLogSourceConfig(props);
+        start(config, config.createConsumer(), config.createBlobStore());
+    }
+
+    void start(FlowLogSourceConfig config, Consumer<byte[], byte[]> consumer, BlobStore store) {
+        this.config = config;
+        this.topic = config.getString(FlowLogSourceConfig.TOPIC);
+        this.containers = config.containers();
+        this.consumer = consumer;
+        this.store = store;
+        this.reader = new FlowLogReader(store, config.getInt(FlowLogSourceConfig.READ_MAX_BYTES));
+        this.readers = Executors.newFixedThreadPool(
+                config.getInt(FlowLogSourceConfig.READ_THREADS), daemon("flowlog-reader"));
+        // Assigned rather than subscribed: a rebalance could move a blob while its records are in flight.
+        String eventHub = config.getString(FlowLogSourceConfig.EVENTHUB_NAME);
+        consumer.assign(config.taskPartitions().stream().map(p -> new TopicPartition(eventHub, p)).toList());
+    }
+
+    private static ThreadFactory daemon(String name) {
+        return runnable -> {
+            Thread thread = new Thread(runnable, name);
+            thread.setDaemon(true);
+            return thread;
+        };
+    }
+
+    @Override
+    public List<SourceRecord> poll() throws InterruptedException {
+        commit(false);
+        long now = System.currentTimeMillis();
+        if (unread.values().stream().noneMatch(from -> from <= now)) {
+            accept(receive());
+        }
+        List<SourceRecord> records = readBlobs();
+        return records.isEmpty() ? null : records;
+    }
+
+    private ConsumerRecords<byte[], byte[]> receive() {
+        try {
+            return consumer.poll(Duration.ofMillis(POLL_WAIT_MS));
+        } catch (org.apache.kafka.common.errors.RetriableException e) {
+            throw new RetriableException("Failed to read from Event Hubs", e);
+        } catch (KafkaException e) {
+            throw new ConnectException("Cannot read from Event Hubs", e);
+        }
+    }
+
+    private void accept(ConsumerRecords<byte[], byte[]> messages) {
+        if (messages.isEmpty()) return;
+        long now = System.currentTimeMillis();
+        tracker.evictIdleSince(now - IDLE_BLOB_MS);
+
+        Map<BlobEvent, BlobRef> wanted = new LinkedHashMap<>();
+        for (ConsumerRecord<byte[], byte[]> message : messages) {
+            for (BlobEvent event : BlobEvent.parse(message.partition(), message.offset(), message.value())) {
+                BlobRef blob = blobOf(event);
+                if (blob != null) wanted.put(event, blob);
+            }
+        }
+        loadPositions(wanted.values(), now);
+
+        wanted.forEach((event, blob) -> {
+            long position = tracker.position(blob).position();
+            long length = event.contentLength();
+            // If everything but the footer was already read, then a previous event covered this one too.
+            boolean covered = position > 0 && length >= position && length <= position + FOOTER_LENGTH;
+            if (!covered) unread.putIfAbsent(blob, now);
+            tracker.received(blob, event.position(), !covered, now);
+        });
+        messages.forEach(message -> tracker.consumed(message.partition(), message.offset()));
+    }
+
+    /** Stores in Event Hubs which events are finished. Failing to is harmless: they are just read again. */
+    void commit(boolean closing) {
+        long now = System.currentTimeMillis();
+        if (!closing && now - lastCommit < COMMIT_INTERVAL_MS) return;
+        lastCommit = now;
+        Map<Integer, Long> offsets = tracker.committable();
+        if (offsets.equals(committed)) return;
+        String eventHub = config.getString(FlowLogSourceConfig.EVENTHUB_NAME);
+        Map<TopicPartition, OffsetAndMetadata> request = new HashMap<>();
+        offsets.forEach((p, offset) -> request.put(new TopicPartition(eventHub, p), new OffsetAndMetadata(offset)));
+        try {
+            consumer.commitSync(request, COMMIT_TIMEOUT);
+            committed = offsets;
+        } catch (KafkaException e) {
+            log.warn("Failed to commit offsets to Event Hubs, will retry", e);
+        }
+    }
+
+    private static boolean isPermanent(Throwable e) {
+        if (e instanceof ClientAuthenticationException) return true;
+        if (!(e instanceof HttpResponseException) || ((HttpResponseException) e).getResponse() == null) return false;
+        int status = ((HttpResponseException) e).getResponse().getStatusCode();
+        return status == 401 || status == 403;
+    }
+
+    /** The flow log blob an event refers to, or null if the event is of no interest. */
+    private BlobRef blobOf(BlobEvent event) {
+        if (!BlobEvent.TYPE_BLOB_CREATED.equals(event.type()) || event.url() == null) {
+            log.debug("Ignoring event at {} of type {}", event.position(), event.type());
+            return null;
+        }
+        if (!config.isAllowedHost(event.url())) {
+            log.warn("Ignoring event at {}: {} is not on a host listed in {}",
+                    event.position(), event.url(), FlowLogSourceConfig.STORAGE_ALLOWED_HOSTS);
+            return null;
+        }
+        BlobRef blob;
+        try {
+            blob = BlobRef.parse(event.url());
+        } catch (IllegalArgumentException e) {
+            log.warn("Ignoring event at {}: {}", event.position(), e.getMessage());
+            return null;
+        }
+        if (!containers.contains(blob.container())) {
+            log.debug("Ignoring event at {} for container {}", event.position(), blob.container());
+            return null;
+        }
+        return blob;
+    }
+
+    private void loadPositions(Iterable<BlobRef> blobs, long now) {
+        Map<Map<String, String>, BlobRef> unknown = new HashMap<>();
+        for (BlobRef blob : blobs) {
+            if (!tracker.knows(blob)) unknown.put(blob.sourcePartition(), blob);
+        }
+        if (unknown.isEmpty()) return;
+        Map<Map<String, String>, Map<String, Object>> offsets =
+                context.offsetStorageReader().offsets(unknown.keySet());
+        unknown.forEach((partition, blob) ->
+                tracker.track(blob, BlobPosition.fromOffset(offsets.get(partition)), now));
+    }
+
+    private List<SourceRecord> readBlobs() throws InterruptedException {
+        // One blob per thread, which bounds how much is buffered.
+        Map<BlobRef, Future<FlowLogReader.ReadResult>> reads = new LinkedHashMap<>();
+        long now = System.currentTimeMillis();
+        List<BlobRef> ready = unread.entrySet().stream().filter(e -> e.getValue() <= now).map(Map.Entry::getKey)
+                .limit(config.getInt(FlowLogSourceConfig.READ_THREADS)).toList();
+        for (BlobRef blob : ready) {
+            unread.remove(blob);
+            BlobPosition from = tracker.position(blob);
+            reads.put(blob, readers.submit(() -> reader.read(blob, from)));
+        }
+
+        List<SourceRecord> records = new ArrayList<>();
+        ConnectException failure = null;
+        for (Map.Entry<BlobRef, Future<FlowLogReader.ReadResult>> entry : reads.entrySet()) {
+            BlobRef blob = entry.getKey();
+            FlowLogReader.ReadResult result;
+            try {
+                result = entry.getValue().get();
+            } catch (ExecutionException e) {
+                ConnectException fatal = handleReadFailure(blob, e.getCause());
+                if (failure == null) failure = fatal;
+                continue;
+            }
+            tracker.read(blob, result.next(), result.records().size(), result.more());
+            if (result.more()) unread.put(blob, now); // to the back of the queue, so other blobs get a turn
+            for (FlowLogReader.FlowLogRecord record : result.records()) {
+                SourceRecord sourceRecord = toSourceRecord(blob, record);
+                inFlight.put(sourceRecord, blob);
+                records.add(sourceRecord);
+            }
+        }
+        if (failure != null) throw failure;
+        return records;
+    }
+
+    /** Skips or reschedules a blob that could not be read. Returns an exception if the task must fail. */
+    private ConnectException handleReadFailure(BlobRef blob, Throwable e) {
+        if (e instanceof BlobStore.BlobNotFoundException) {
+            log.warn("Skipping blob {}: it no longer exists", blob);
+            tracker.read(blob, tracker.position(blob), 0, false);
+            return null;
+        }
+        if (e instanceof FlowLogFormatException) {
+            log.error("Skipping blob {}: it is not a valid flow log", blob, e);
+            tracker.read(blob, tracker.position(blob), 0, false);
+            return null;
+        }
+        if (isPermanent(e)) {
+            return new ConnectException("Not allowed to read blob " + blob, e);
+        }
+        long retryMs = config.getLong(FlowLogSourceConfig.READ_RETRY_MS);
+        log.warn("Failed to read blob {}, will retry in {} ms", blob, retryMs, e);
+        unread.put(blob, System.currentTimeMillis() + retryMs);
+        return null;
+    }
+
+    private SourceRecord toSourceRecord(BlobRef blob, FlowLogReader.FlowLogRecord record) {
+        ConnectHeaders headers = new ConnectHeaders();
+        headers.addString(HEADER_ACCOUNT, blob.account());
+        headers.addString(HEADER_CONTAINER, blob.container());
+        headers.addString(HEADER_BLOB, blob.blobName());
+        headers.addLong(HEADER_OFFSET, record.after().position() - record.length());
+        return new SourceRecord(
+                blob.sourcePartition(),
+                record.after().toOffset(),
+                topic,
+                null,
+                Schema.STRING_SCHEMA,
+                recordKey(blob),
+                Schema.STRING_SCHEMA,
+                new String(record.buffer(), record.offset(), record.length(), StandardCharsets.UTF_8),
+                recordTime(record),
+                headers);
+    }
+
+    /**
+     * The blob name without its hourly part. It identifies the flow log and network interface, so all of
+     * an interface's records land in the same Kafka partition, in order.
+     */
+    static String recordKey(BlobRef blob) {
+        return HOUR_PATH.matcher(blob.blobName()).replaceFirst("");
+    }
+
+    /** The record's own top-level "time", or null if it has none. */
+    static Long recordTime(FlowLogReader.FlowLogRecord record) {
+        try (JsonParser parser = JSON.createParser(record.buffer(), record.offset(), record.length())) {
+            if (parser.nextToken() != JsonToken.START_OBJECT) return null;
+            while (parser.nextToken() == JsonToken.FIELD_NAME) {
+                boolean isTime = "time".equals(parser.currentName());
+                JsonToken value = parser.nextToken();
+                if (isTime) {
+                    return value == JsonToken.VALUE_STRING
+                            ? OffsetDateTime.parse(parser.getText()).toInstant().toEpochMilli() : null;
+                }
+                parser.skipChildren();
+            }
+        } catch (IOException | DateTimeParseException e) {
+            log.debug("Could not determine the time of a flow log record", e);
+        }
+        return null;
+    }
+
+    /** Called once the record is safely in Kafka, or was dropped by a transformation or error handling. */
+    @Override
+    public void commitRecord(SourceRecord record, RecordMetadata metadata) {
+        BlobRef blob = inFlight.remove(record);
+        if (blob != null) tracker.delivered(blob);
+    }
+
+    @Override
+    public void stop() {
+        if (readers != null) readers.shutdownNow();
+        if (consumer != null) {
+            commit(true);
+            consumer.close(COMMIT_TIMEOUT);
+        }
+        if (store != null) store.close();
+    }
+}

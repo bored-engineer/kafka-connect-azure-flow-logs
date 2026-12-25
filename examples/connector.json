@@ -1,0 +1,12 @@
+{
+  "name": "azure-flowlogs",
+  "config": {
+    "connector.class": "com.github.boredengineer.kafka.connect.azure.flowlogs.FlowLogSourceConnector",
+    "tasks.max": "4",
+    "key.converter": "org.apache.kafka.connect.storage.StringConverter",
+    "value.converter": "org.apache.kafka.connect.storage.StringConverter",
+    "topic": "azure-flowlogs",
+    "eventhub.namespace": "<namespace>.servicebus.windows.net",
+    "eventhub.name": "flowlogs"
+  }
+}
