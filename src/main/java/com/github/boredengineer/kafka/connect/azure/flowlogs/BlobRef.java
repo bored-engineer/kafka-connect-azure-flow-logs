@@ -2,6 +2,7 @@ package com.github.boredengineer.kafka.connect.azure.flowlogs;
 
 import com.azure.storage.blob.BlobUrlParts;
 
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
@@ -32,9 +33,16 @@ public record BlobRef(String serviceEndpoint, String account, String container, 
         return new BlobRef(endpoint, parts.getAccountName(), parts.getBlobContainerName(), parts.getBlobName(), url);
     }
 
-    /** The Kafka Connect source partition for this blob. */
+    /**
+     * The Kafka Connect source partition for this blob. Connect finds the offsets of a partition by its serialized
+     * bytes, so the order must never change. That of {@link Map#of} differs in each JVM.
+     */
     public Map<String, String> sourcePartition() {
-        return Map.of(PARTITION_ACCOUNT, account, PARTITION_CONTAINER, container, PARTITION_BLOB, blobName);
+        Map<String, String> partition = new LinkedHashMap<>();
+        partition.put(PARTITION_ACCOUNT, account);
+        partition.put(PARTITION_CONTAINER, container);
+        partition.put(PARTITION_BLOB, blobName);
+        return partition;
     }
 
     @Override
