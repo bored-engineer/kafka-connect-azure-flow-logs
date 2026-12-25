@@ -1,26 +1,36 @@
+# Minor and patch updates are grouped, so that they can be merged automatically by workflows/dependabot.yml.
+# Major updates get a pull request each, for review.
 version: 2
 updates:
   - package-ecosystem: gradle
     directory: /
     schedule:
-      interval: weekly
+      interval: daily
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: build
     groups:
       gradle:
         patterns: ["*"]
+        update-types: [minor, patch]
     ignore:
-      # Kafka is chosen for compatibility with the workers, and Confluent's version follows from it.
+      # Kafka is chosen for compatibility with the workers, and the versions of Confluent and SLF4J follow from it.
       - dependency-name: "org.apache.kafka:*"
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
       - dependency-name: "io.confluent:*"
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "org.slf4j:*"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: weekly
+      interval: daily
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: ci
     groups:
       actions:
         patterns: ["*"]
+        update-types: [minor, patch]

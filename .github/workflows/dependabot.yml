@@ -1,0 +1,89 @@
+# Merges Dependabot's minor and patch updates once CI has passed. If that changes a library in the plugin zip, the
+# next patch version is released. Waiting for new versions to settle is up to the cooldown in ../dependabot.yml.
+name: Dependabot merge
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dependabot-merge
+
+jobs:
+  merge:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      startsWith(github.event.workflow_run.head_branch, 'dependabot/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: write
+    outputs:
+      commit: ${{ steps.merge.outputs.commit }}
+      tag: ${{ steps.version.outputs.tag }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Merge
+        id: merge
+        env:
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          pr=$(gh pr list --head "$BRANCH" --base main --state open --json number,headRefOid,author \
+            --jq ".[] | select(.author.login == \"app/dependabot\" and .headRefOid == \"$HEAD\") | .number")
+          if [ -z "$pr" ]; then
+            echo "::notice::No open Dependabot pull request for this commit"
+            exit 0
+          fi
+          commits=$(gh api "repos/$GH_REPO/pulls/$pr/commits" --paginate)
+          if ! jq -e 'all(.[]; .author.login == "dependabot[bot]" and .commit.verification.verified)' <<< "$commits"; then
+            echo "::notice::#$pr has commits that are not Dependabot's, leaving it for review"
+            exit 0
+          fi
+          types=$(jq -r '.[].commit.message' <<< "$commits" | sed -n 's/^ *update-type: *//p' | sort -u)
+          if [ -z "$types" ] || grep -qvE '^version-update:semver-(minor|patch)$' <<< "$types"; then
+            echo "::notice::#$pr is not only minor and patch updates, leaving it for review"
+            exit 0
+          fi
+          gh pr merge "$pr" --squash --delete-branch --match-head-commit "$HEAD"
+          echo "commit=$(gh pr view "$pr" --json mergeCommit --jq .mergeCommit.oid)" >> "$GITHUB_OUTPUT"
+
+      - name: Choose the version to release
+        id: version
+        if: steps.merge.outputs.commit
+        env:
+          RUN: ${{ github.event.workflow_run.id }}
+        run: |
+          latest=$(gh release view --json tagName --jq .tagName)
+          gh run download "$RUN" --name plugin --dir new
+          gh release download "$latest" --pattern '*.zip' --dir old
+          libraries() { unzip -Z1 "$1"/*.zip | grep '/lib/.*\.jar$' | grep -v '/kafka-connect-azure-flow-logs-' | sort; }
+          if diff <(libraries old) <(libraries new); then
+            echo "::notice::The plugin zip has the same libraries as $latest, so there is nothing to release"
+            exit 0
+          fi
+          if ! [[ "$latest" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            echo "::error::Cannot tell which version follows $latest"
+            exit 1
+          fi
+          echo "tag=v${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: merge
+    if: needs.merge.outputs.tag
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.merge.outputs.tag }}
+      ref: ${{ needs.merge.outputs.commit }}

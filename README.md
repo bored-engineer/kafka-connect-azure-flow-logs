@@ -166,7 +166,7 @@ The key and headers are the same as for raw records, and the timestamp is the fl
 
 ## What has been tested
 
-On Azure, with the plugin zip of release 0.1.0-rc2 in Kafka Connect 4.1.0: VNet flow logs of versions 4 and 5, streamed as Network Watcher wrote them, as raw records with and without a schema and as OCSF. The worker used exactly-once delivery and was killed three times. Every record and flow arrived once, in order and unchanged. The Azure setup was created by [`examples/setup.sh`](examples/setup.sh), and the worker was signed in to Entra ID through the Azure CLI.
+On Azure, with the plugin zip of a release candidate of 0.1.0 in Kafka Connect 4.1.0: VNet flow logs of versions 4 and 5, streamed as Network Watcher wrote them, as raw records with and without a schema and as OCSF. The worker used exactly-once delivery and was killed three times. Every record and flow arrived once, in order and unchanged. The Azure setup was created by [`examples/setup.sh`](examples/setup.sh), and the worker was signed in to Entra ID through the Azure CLI.
 
 In the automated tests:
 
@@ -178,7 +178,9 @@ Not tested on Azure yet: signing in with a connection string, managed identity, 
 
 ## Releasing
 
-Set `version` in [`build.gradle.kts`](build.gradle.kts), commit, and push a tag of the same version, such as `v0.1.0`. GitHub Actions then runs all tests and publishes a release with the plugin zip. A tag with a hyphen, such as `v0.2.0-rc1`, becomes a pre-release.
+Push a tag such as `v0.2.0`. GitHub Actions then runs all tests and publishes a release with the plugin zip, whose version is taken from the tag. A tag with a hyphen, such as `v0.2.0-rc1`, becomes a pre-release.
+
+Dependabot proposes an update once a version has been out for 7 days. Minor and patch updates are [merged automatically](.github/workflows/dependabot.yml) if CI passes. If that changes a library in the plugin zip, the next patch version is released right away, from everything that is on `main`. Major updates are left open for review.
 
 ## License
 
