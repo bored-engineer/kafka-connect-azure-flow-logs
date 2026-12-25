@@ -5,7 +5,7 @@ plugins {
 }
 
 group = "com.github.bored-engineer"
-version = "0.1.0"
+version = "0.1.0-rc1"
 
 repositories {
     mavenCentral()
