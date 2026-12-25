@@ -128,6 +128,7 @@ The key and headers are the same as for raw records, and the timestamp is the fl
 - **Duplicates.** `metadata.uid` identifies a flow event and stays the same if it is delivered again.
 - **Volume.** A raw record can hold thousands of flows, so expect many more, smaller records.
 - **Malformed flows** are logged and skipped.
+- **Private link fields** come from version 5 flow logs. In our test on Azure, inbound IPv6 traffic without any private link also had values in them, such as `0.0.0.17` as `source_nat_ip`. They are passed on as Azure wrote them.
 - **Switching formats** on a running connector continues where it was. A raw record that was only partly written as OCSF is written again as a whole. Use a new `topic`, so that the formats don't mix.
 - **Downgrading** to a version without OCSF output is safe in the same way.
 
