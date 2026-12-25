@@ -23,7 +23,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeParseException;
@@ -32,6 +31,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -86,6 +86,9 @@ public class FlowLogSourceTask extends SourceTask {
     private final Map<SourceRecord, BlobRef> inFlight = Collections.synchronizedMap(new IdentityHashMap<>());
     /** With OCSF, the flow log records that were read but not completely split up yet. */
     private final Deque<Splitting> splitting = new ArrayDeque<>();
+
+    /** Fields missing from the schema of raw records that were already logged. */
+    private final Set<String> unknownFields = new HashSet<>();
 
     private static final class Splitting {
         final BlobRef blob;
@@ -358,8 +361,18 @@ public class FlowLogSourceTask extends SourceTask {
     }
 
     private SourceRecord toSourceRecord(BlobRef blob, FlowLogReader.FlowLogRecord record) {
-        String json = new String(record.buffer(), record.offset(), record.length(), StandardCharsets.UTF_8);
-        return toSourceRecord(blob, record, record.after(), Schema.STRING_SCHEMA, json, recordTime(record));
+        RawRecord value = new RawRecord(record.buffer(), record.offset(), record.length());
+        try {
+            value.parse(field -> {
+                if (unknownFields.add(field)) {
+                    log.warn("Azure's field {} is not in the schema. It is only written with StringConverter", field);
+                }
+            });
+        } catch (IOException e) {
+            log.error("The record at {} of blob {} is not valid JSON. It is only written with StringConverter; other "
+                    + "converters write an empty record", record.before().position(), blob, e);
+        }
+        return toSourceRecord(blob, record, record.after(), value.schema(), value, recordTime(record));
     }
 
     private SourceRecord toSourceRecord(BlobRef blob, FlowLogReader.FlowLogRecord record, BlobPosition after,

@@ -74,7 +74,7 @@ class OcsfFlowsTest {
         return withoutNulls(MAPPER.readTree(converter.fromConnectData("t", event.schema(), event)));
     }
 
-    private static JsonNode withoutNulls(JsonNode node) {
+    static JsonNode withoutNulls(JsonNode node) {
         if (node instanceof ObjectNode object) {
             for (Iterator<JsonNode> i = object.elements(); i.hasNext(); ) {
                 if (i.next().isNull()) i.remove();

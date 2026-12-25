@@ -1,6 +1,6 @@
 # kafka-connect-azure-flow-logs
 
-A Kafka Connect source connector that streams Azure Network Watcher flow logs (VNet and NSG) into Kafka as they are written to Blob Storage. Each element of a blob's `records` array becomes one Kafka record, with its JSON unchanged. Optionally, each flow becomes one [OCSF](#ocsf-output) event with a schema instead.
+A Kafka Connect source connector that streams Azure Network Watcher flow logs (VNet and NSG) into Kafka as they are written to Blob Storage. Each element of a blob's `records` array becomes one Kafka record, structured as in Azure. Optionally, each flow becomes one [OCSF](#ocsf-output) event instead. Both have a schema, which the [converter](#with-or-without-a-schema) can write or leave out.
 
 ## Why flow logs need their own connector
 
@@ -70,22 +70,37 @@ Build the plugin (Gradle, with JDK 17 installed for the tests):
 gradle build
 ```
 
-Unzip `build/distributions/kafka-connect-azure-flow-logs-0.1.0.zip` into a directory on the workers' `plugin.path`, then create a connector from [`examples/connector.json`](examples/connector.json). Use `StringConverter` for values: `JsonConverter` would wrap each record in a quoted string.
+Unzip `build/distributions/kafka-connect-azure-flow-logs-0.1.0.zip` into a directory on the workers' `plugin.path`, then create a connector from [`examples/connector.json`](examples/connector.json). Its `StringConverter` writes Azure's JSON unchanged; see [below](#with-or-without-a-schema) for the alternatives.
 
 ## Records
 
 | Part | Content |
 | --- | --- |
 | Key | Blob name without its `y=/m=/d=/h=/m=` part, so each interface's records stay in order in one partition |
-| Value | The flow log record's JSON, as a string. It still holds many flow tuples; they are only split up with [OCSF output](#ocsf-output) |
+| Value | The flow log record, structured as in Azure. It still holds many flow tuples; they are only split up with [OCSF output](#ocsf-output) |
 | Timestamp | The record's `time` field |
 | Headers | `azure.storage.account`, `azure.storage.container`, `azure.storage.blob`, `azure.storage.blob.offset` |
 
+### With or without a schema
+
+The connector gives Kafka Connect typed records, and `value.converter` decides what is written:
+
+| `value.converter` | Written |
+| --- | --- |
+| `StringConverter` | Azure's JSON, byte for byte, without a schema |
+| `JsonConverter` with `value.converter.schemas.enable=false` | Plain JSON of the fields in the schema, without a schema. Fields that aren't set are `null` |
+| `JsonConverter` | The same, with the schema in every record |
+| Avro, Protobuf or JSON Schema converter | Typed records, with their schema in a schema registry |
+
+The [schema](src/main/java/com/github/boredengineer/kafka/connect/azure/flowlogs/RawRecord.java) has the names and nesting that Azure documents for [VNet](https://learn.microsoft.com/en-us/azure/network-watcher/vnet-flow-logs-overview#log-format) and [NSG](https://learn.microsoft.com/en-us/azure/network-watcher/nsg-flow-logs-overview#log-format) flow logs. It is one schema for both, as they may share a topic, so all fields are optional. Flow tuples remain comma-separated strings.
+
+If Azure adds a field, only `StringConverter` writes it until the schema has it too. The connector logs a warning when it first sees one. `StringConverter` also only writes the original JSON if no transformation has changed the value.
+
 ## OCSF output
 
-With `output.format=ocsf`, the connector writes one [OCSF 1.3.0 Network Activity](https://schema.ocsf.io/1.3.0/classes/network_activity) event for each flow tuple, instead of the raw JSON. OCSF is a vendor-neutral schema for security events. Version 1.3.0 is used because it is the latest that [Amazon Security Lake accepts from custom sources](https://docs.aws.amazon.com/security-lake/latest/userguide/custom-sources.html).
+With `output.format=ocsf`, the connector writes one [OCSF 1.3.0 Network Activity](https://schema.ocsf.io/1.3.0/classes/network_activity) event for each flow tuple, instead of Azure's records. OCSF is a vendor-neutral schema for security events. Version 1.3.0 is used because it is the latest that [Amazon Security Lake accepts from custom sources](https://docs.aws.amazon.com/security-lake/latest/userguide/custom-sources.html).
 
-The events are Connect structs with a typed schema, so the value converter decides on the wire format. Use one that supports schemas, for example Avro with a schema registry, whose converter has to be installed on the workers:
+Use a value converter that supports schemas, for example Avro with a schema registry, whose converter has to be installed on the workers:
 
 ```json
 "output.format": "ocsf",
@@ -121,7 +136,7 @@ The key and headers are the same as for raw records, and the timestamp is the fl
 | Property | Default | |
 | --- | --- | --- |
 | `topic` | required | Kafka topic to write to |
-| `output.format` | `raw` | `raw`, or `ocsf` for [OCSF events](#ocsf-output) |
+| `output.format` | `raw` | `raw` for Azure's structure, or `ocsf` for [OCSF events](#ocsf-output) |
 | `eventhub.namespace` | required | `<name>.servicebus.windows.net`, Standard tier or above |
 | `eventhub.name` | required | Event hub that receives the events |
 | `eventhub.connection.string` | | Instead of Entra ID. Needs Listen rights |

@@ -61,9 +61,9 @@ public final class FlowLogSourceConfig extends AbstractConfig {
             .define(TOPIC, Type.STRING, ConfigDef.NO_DEFAULT_VALUE, new ConfigDef.NonEmptyString(), Importance.HIGH,
                     "Kafka topic to write flow log records to.")
             .define(OUTPUT_FORMAT, Type.STRING, FORMAT_RAW, ConfigDef.ValidString.in(FORMAT_RAW, FORMAT_OCSF),
-                    Importance.MEDIUM, "What to write: 'raw' for each flow log record's JSON unchanged, as a string, "
+                    Importance.MEDIUM, "What to write: 'raw' for each flow log record as Azure structures it, "
                             + "or 'ocsf' for one OCSF " + OcsfSchema.VERSION + " Network Activity event per flow "
-                            + "tuple, with a schema.")
+                            + "tuple. Both have a schema, and the value.converter decides whether to write it.")
             .define(EVENTHUB_NAMESPACE, Type.STRING, ConfigDef.NO_DEFAULT_VALUE, new ConfigDef.NonEmptyString(),
                     Importance.HIGH, "Host name of the Event Hubs namespace, e.g. my-namespace.servicebus.windows.net. "
                             + "Needs the Standard tier or above.")

@@ -1,5 +1,6 @@
 package com.github.boredengineer.kafka.connect.azure.flowlogs;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.OffsetSpec;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
@@ -136,6 +137,19 @@ class EndToEndTest {
     void stop() {
         if (connect != null) connect.stop();
         if (azure != null) azure.close();
+    }
+
+    @Test
+    void writesRawRecordsWithoutASchemaAsJson() throws Exception {
+        startConnector("disabled", Map.of(
+                "value.converter", JsonConverter.class.getName(), "value.converter.schemas.enable", "false"));
+        List<String> records = List.of(OcsfFlowsTest.vnetRecord(0, 3), OcsfFlowsTest.vnetRecord(3, 2));
+        write(BLOB, records);
+        ObjectMapper mapper = new ObjectMapper();
+        List<String> values = consume(connect, 2);
+        for (int i = 0; i < 2; i++) {
+            assertEquals(mapper.readTree(records.get(i)), OcsfFlowsTest.withoutNulls(mapper.readTree(values.get(i))));
+        }
     }
 
     /** With more flows in a record than a task emits at once, and a restart in between. */

@@ -135,8 +135,9 @@ class FlowLogSourceTaskTest {
         }
     }
 
+    /** What StringConverter would write. */
     private static List<Object> values(List<SourceRecord> records) {
-        return new ArrayList<>(records.stream().map(SourceRecord::value).toList());
+        return new ArrayList<>(records.stream().map(r -> r.value().toString()).toList());
     }
 
     @Test
