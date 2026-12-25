@@ -5,7 +5,8 @@ plugins {
 }
 
 group = "com.github.bored-engineer"
-version = "0.1.0"
+// Releases take their version from the tag, see .github/workflows/release.yml.
+version = providers.gradleProperty("releaseVersion").getOrElse("0.0.0-SNAPSHOT")
 
 repositories {
     mavenCentral()

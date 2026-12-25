@@ -3,6 +3,16 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_call:
+    inputs:
+      tag:
+        description: Tag to create for the release
+        type: string
+        required: true
+      ref:
+        description: Commit to release
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -10,6 +20,9 @@ permissions:
 jobs:
   build:
     uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ inputs.ref }}
+      version: ${{ inputs.tag || github.ref_name }}
 
   release:
     needs: build
@@ -25,13 +38,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+          TARGET: ${{ inputs.ref }}
         run: |
-          zip="kafka-connect-azure-flow-logs-${TAG#v}.zip"
-          if [ ! -f "$zip" ]; then
-            echo "::error::Tag $TAG does not match the version in build.gradle.kts, which built: $(ls)"
-            exit 1
-          fi
-          args=()
+          args=(--title "$TAG" --generate-notes)
           case "$TAG" in *-*) args+=(--prerelease) ;; esac
-          gh release create "$TAG" "$zip" --verify-tag --title "$TAG" --generate-notes "${args[@]}"
+          # Without a target, the tag was pushed and must exist. Otherwise it is created here.
+          if [ -n "$TARGET" ]; then args+=(--target "$TARGET"); else args+=(--verify-tag); fi
+          gh release create "$TAG" "kafka-connect-azure-flow-logs-${TAG#v}.zip" "${args[@]}"
