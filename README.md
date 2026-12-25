@@ -166,7 +166,7 @@ The key and headers are the same as for raw records, and the timestamp is the fl
 
 ## What has been tested
 
-On Azure, with a version from before the schemas and OCSF output were added: streaming 16 blobs that a test program wrote like Network Watcher does, with a restart and more tasks in between, signed in to Entra ID through the Azure CLI. How Network Watcher itself writes blobs and raises events was observed separately.
+On Azure, with the plugin zip of release 0.1.0-rc2 in Kafka Connect 4.1.0: VNet flow logs of versions 4 and 5, streamed as Network Watcher wrote them, as raw records with and without a schema and as OCSF. The worker used exactly-once delivery and was killed three times. Every record and flow arrived once, in order and unchanged. The Azure setup was created by [`examples/setup.sh`](examples/setup.sh), and the worker was signed in to Entra ID through the Azure CLI.
 
 In the automated tests:
 
@@ -174,7 +174,7 @@ In the automated tests:
 - A Kafka broker and Connect worker with a simulated Azure, both at-least-once and exactly-once.
 - NSG flow logs, but only with records based on Microsoft's documentation.
 
-Not tested on Azure yet: signing in with a connection string, managed identity, service principal, account key or SAS token; runs long enough to renew the sign-in token; and exactly-once delivery.
+Not tested on Azure yet: signing in with a connection string, managed identity, service principal, account key or SAS token; and runs long enough to renew the sign-in token.
 
 ## Releasing
 
