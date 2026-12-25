@@ -9,14 +9,14 @@ repositories {
     mavenCentral()
 }
 
-val kafkaVersion = "3.9.1"
+val kafkaVersion = "3.9.2"
 
 dependencies {
     // Provided by the Kafka Connect runtime; never bundle these.
     compileOnly("org.apache.kafka:connect-api:$kafkaVersion")
     compileOnly("org.apache.kafka:kafka-clients:$kafkaVersion")
 
-    implementation(platform("com.azure:azure-sdk-bom:1.2.38"))
+    implementation(platform("com.azure:azure-sdk-bom:1.3.10"))
     implementation("com.azure:azure-storage-blob")
     implementation("com.azure:azure-identity")
     implementation("com.fasterxml.jackson.core:jackson-databind")
@@ -29,7 +29,7 @@ dependencies {
     testImplementation("org.apache.kafka:kafka_2.13:$kafkaVersion:test")
     testImplementation("org.apache.kafka:kafka-clients:$kafkaVersion:test")
     testImplementation("org.apache.kafka:kafka-server-common:$kafkaVersion:test")
-    testImplementation(platform("org.junit:junit-bom:5.11.4"))
+    testImplementation(platform("org.junit:junit-bom:5.14.5"))
     testImplementation("org.junit.jupiter:junit-jupiter")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
     testRuntimeOnly("org.slf4j:slf4j-simple:1.7.36")
