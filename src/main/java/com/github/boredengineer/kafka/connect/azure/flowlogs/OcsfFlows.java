@@ -202,11 +202,11 @@ final class OcsfFlows {
                         .put("network_interface_ips", interfaceIps)
                         .put("private_link_id", vnet ? field(f, 13) : null)
                         .put("source_nat_ip", vnet ? field(f, 14) : null)
-                        .put("source_nat_port", vnet ? integer(field(f, 15)) : null));
+                        .put("source_nat_port", vnet ? natPort(field(f, 15)) : null));
     }
 
     private static Struct endpoint(String ip, String port) {
-        return new Struct(OcsfSchema.ENDPOINT).put("ip", ip).put("port", port.isEmpty() ? null : integer(port));
+        return new Struct(OcsfSchema.ENDPOINT).put("ip", ip).put("port", port.isEmpty() ? null : Integer.valueOf(port));
     }
 
     /** Adds what is known about the resource that the flow was captured at. */
@@ -261,8 +261,9 @@ final class OcsfFlows {
         return index < fields.length && !fields[index].isEmpty() ? fields[index] : null;
     }
 
-    private static Integer integer(String value) {
-        return value == null ? null : Integer.valueOf(value);
+    /** Azure doesn't document what flows without private link have here, so anything but a number is ignored. */
+    private static Integer natPort(String value) {
+        return value != null && value.matches("\\d{1,5}") ? Integer.valueOf(value) : null;
     }
 
     private static String text(JsonNode node, String field) {

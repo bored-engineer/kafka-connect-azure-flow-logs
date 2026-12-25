@@ -160,6 +160,12 @@ class OcsfFlowsTest {
         assertEquals("822134362", event.getStruct("unmapped").getString("private_link_id"));
         assertEquals("10.26.252.5", event.getStruct("unmapped").getString("source_nat_ip"));
         assertEquals(4890, event.getStruct("unmapped").getInt32("source_nat_port"));
+
+        for (String none : List.of(",,", "-,-,-")) {
+            Struct other = only(vnetRecord(VNET_ID, 5,
+                    "1663146003599,10.0.0.6,10.0.0.7,1,2,6,I,B,NX,0,0,0,0," + none));
+            assertNull(other.getStruct("unmapped").getInt32("source_nat_port"));
+        }
     }
 
     @Test
