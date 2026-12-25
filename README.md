@@ -54,6 +54,8 @@ The position in each blob is the Connect source offset, down to the flow with OC
 
 ## Setup
 
+[VNet flow logs](https://learn.microsoft.com/en-us/azure/network-watcher/vnet-flow-logs-manage) must already be enabled and written to a storage account. Existing NSG flow logs work too, but Azure no longer lets new ones be created.
+
 [`examples/setup.sh`](examples/setup.sh) creates the event hub, the Event Grid forwarding and the role assignments for an existing storage account:
 
 ```bash
@@ -64,10 +66,10 @@ It creates 32 partitions, the Standard tier's maximum. That caps the number of t
 
 If you set up the forwarding yourself, `PartitionKey` must be the dynamic value `data.url`. Without it, tasks can read the same blob at once and emit duplicates.
 
-Build the plugin (Gradle, with JDK 17 installed for the tests):
+Build the plugin. This needs JDK 17, and also runs the tests:
 
 ```bash
-gradle build
+./gradlew build
 ```
 
 Unzip `build/distributions/kafka-connect-azure-flow-logs-0.1.0.zip` into a directory on the workers' `plugin.path`, then create a connector from [`examples/connector.json`](examples/connector.json). Its `StringConverter` writes Azure's JSON unchanged; see [below](#with-or-without-a-schema) for the alternatives.
@@ -91,6 +93,8 @@ The connector gives Kafka Connect typed records, and `value.converter` decides w
 | `JsonConverter` with `value.converter.schemas.enable=false` | Plain JSON of the fields in the schema, without a schema. Fields that aren't set are `null` |
 | `JsonConverter` | The same, with the schema in every record |
 | Avro, Protobuf or JSON Schema converter | Typed records, with their schema in a schema registry |
+
+With Confluent's `ProtobufConverter`, also set `value.converter.optional.for.nullables=true`. Otherwise, fields that aren't set can't be told from empty strings and zeros. Lists that aren't set are always read back as empty.
 
 The [schema](src/main/java/com/github/boredengineer/kafka/connect/azure/flowlogs/RawRecord.java) has the names and nesting that Azure documents for [VNet](https://learn.microsoft.com/en-us/azure/network-watcher/vnet-flow-logs-overview#log-format) and [NSG](https://learn.microsoft.com/en-us/azure/network-watcher/nsg-flow-logs-overview#log-format) flow logs. It is one schema for both, as they may share a topic, so all fields are optional. Flow tuples remain comma-separated strings.
 
@@ -130,7 +134,6 @@ The key and headers are the same as for raw records, and the timestamp is the fl
 - **Malformed flows** are logged and skipped.
 - **Private link fields** come from version 5 flow logs. In our test on Azure, inbound IPv6 traffic without any private link also had values in them, such as `0.0.0.17` as `source_nat_ip`. They are passed on as Azure wrote them.
 - **Switching formats** on a running connector continues where it was. A raw record that was only partly written as OCSF is written again as a whole. Use a new `topic`, so that the formats don't mix.
-- **Downgrading** to a version without OCSF output is safe in the same way.
 
 ## Configuration
 
@@ -160,3 +163,19 @@ The key and headers are the same as for raw records, and the timestamp is the fl
 - **More partitions.** After adding partitions (Premium or Dedicated tier), restart the connector so that they are read.
 - **Hourly rollover.** The last minute of an hour is written to the old blob about 30 seconds into the next hour. Nothing marks a blob as finished, and the connector doesn't need it to.
 - **Offsets** accumulate at one small key per blob, so one per interface per hour, in the Connect offsets topic.
+
+## What has been tested
+
+On Azure, with a version from before the schemas and OCSF output were added: streaming 16 blobs that a test program wrote like Network Watcher does, with a restart and more tasks in between, signed in to Entra ID through the Azure CLI. How Network Watcher itself writes blobs and raises events was observed separately.
+
+In the automated tests:
+
+- Raw and OCSF output of VNet flow logs of versions 4 and 5 that were [captured on Azure](src/test/resources/flowlogs/README.md), including with Confluent's Avro, Protobuf and JSON Schema converters and a mock schema registry.
+- A Kafka broker and Connect worker with a simulated Azure, both at-least-once and exactly-once.
+- NSG flow logs, but only with records based on Microsoft's documentation.
+
+Not tested on Azure yet: signing in with a connection string, managed identity, service principal, account key or SAS token; runs long enough to renew the sign-in token; and exactly-once delivery.
+
+## License
+
+[MIT](LICENSE). Some of the records in the tests are adapted from the samples in Microsoft's documentation of [VNet](https://learn.microsoft.com/en-us/azure/network-watcher/vnet-flow-logs-overview) and [NSG](https://learn.microsoft.com/en-us/azure/network-watcher/nsg-flow-logs-overview) flow logs, © Microsoft, whose code samples are under the [MIT license](https://github.com/MicrosoftDocs/azure-docs/blob/main/LICENSE-CODE) too.
