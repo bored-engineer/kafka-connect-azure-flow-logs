@@ -19,7 +19,7 @@ repositories {
 val kafkaVersion = "3.9.2"
 val confluentVersion = "7.9.11" // the release for Kafka 3.9
 val azureVersion = "1.3.10"
-val junitVersion = "5.14.5"
+val junitVersion = "6.1.3"
 
 dependencies {
     // Provided by the Kafka Connect runtime; never bundle these.
