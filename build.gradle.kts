@@ -7,16 +7,23 @@ version = "0.1.0"
 
 repositories {
     mavenCentral()
+    // Only for testing with the schema registry converters.
+    maven("https://packages.confluent.io/maven/") {
+        content { includeGroup("io.confluent") }
+    }
 }
 
 val kafkaVersion = "3.9.2"
+val confluentVersion = "7.9.11" // the release for Kafka 3.9
+val azureVersion = "1.3.10"
+val junitVersion = "5.14.5"
 
 dependencies {
     // Provided by the Kafka Connect runtime; never bundle these.
     compileOnly("org.apache.kafka:connect-api:$kafkaVersion")
     compileOnly("org.apache.kafka:kafka-clients:$kafkaVersion")
 
-    implementation(platform("com.azure:azure-sdk-bom:1.3.10"))
+    implementation(platform("com.azure:azure-sdk-bom:$azureVersion"))
     implementation("com.azure:azure-storage-blob")
     implementation("com.azure:azure-identity")
     implementation("com.fasterxml.jackson.core:jackson-databind")
@@ -29,7 +36,7 @@ dependencies {
     testImplementation("org.apache.kafka:kafka_2.13:$kafkaVersion:test")
     testImplementation("org.apache.kafka:kafka-clients:$kafkaVersion:test")
     testImplementation("org.apache.kafka:kafka-server-common:$kafkaVersion:test")
-    testImplementation(platform("org.junit:junit-bom:5.14.5"))
+    testImplementation(platform("org.junit:junit-bom:$junitVersion"))
     testImplementation("org.junit.jupiter:junit-jupiter")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
     testRuntimeOnly("org.slf4j:slf4j-simple:1.7.36")
@@ -39,13 +46,50 @@ java {
     withSourcesJar()
 }
 
+// Tests with the converters that need a schema registry. Separate, as their dependencies would replace some
+// of the versions that the connector ships with.
+val converterTest = sourceSets.create("converterTest") {
+    compileClasspath += sourceSets.main.get().output
+    runtimeClasspath += sourceSets.main.get().output
+    resources.srcDir("src/test/resources")
+}
+
+dependencies {
+    val implementation = converterTest.implementationConfigurationName
+    listOf("avro", "protobuf", "json-schema").forEach {
+        implementation("io.confluent:kafka-connect-$it-converter:$confluentVersion") {
+            exclude(group = "org.apache.kafka") // Confluent's own builds of it
+        }
+    }
+    implementation("org.apache.kafka:connect-api:$kafkaVersion")
+    implementation("org.apache.kafka:connect-json:$kafkaVersion")
+    implementation(platform("com.azure:azure-sdk-bom:$azureVersion"))
+    implementation("com.azure:azure-storage-blob")
+    implementation("com.fasterxml.jackson.core:jackson-databind")
+    implementation(platform("org.junit:junit-bom:$junitVersion"))
+    implementation("org.junit.jupiter:junit-jupiter")
+    converterTest.runtimeOnlyConfigurationName("org.junit.platform:junit-platform-launcher")
+    converterTest.runtimeOnlyConfigurationName("org.slf4j:slf4j-simple:1.7.36")
+}
+
 tasks.withType<JavaCompile>().configureEach {
     options.release.set(17)
     options.encoding = "UTF-8"
     options.compilerArgs.addAll(listOf("-Xlint:all", "-Xlint:-serial", "-Xlint:-options"))
 }
 
-tasks.test {
+val converterTestTask = tasks.register<Test>("converterTest") {
+    group = "verification"
+    description = "Runs the tests with Avro, Protobuf and JSON Schema converters."
+    testClassesDirs = converterTest.output.classesDirs
+    classpath = converterTest.runtimeClasspath
+}
+
+tasks.check {
+    dependsOn(converterTestTask)
+}
+
+tasks.withType<Test>().configureEach {
     useJUnitPlatform()
     // Kafka 3.9 does not run on the newest JDKs.
     javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(17)) })
@@ -70,7 +114,7 @@ val connectPlugin = tasks.register<Sync>("connectPlugin") {
         from(tasks.jar)
         from(configurations.runtimeClasspath)
     }
-    from("README.md")
+    from("README.md", "LICENSE")
 }
 
 val connectPluginZip = tasks.register<Zip>("connectPluginZip") {
