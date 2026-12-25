@@ -1,3 +1,5 @@
+import java.util.zip.ZipFile
+
 plugins {
     `java-library`
 }
@@ -104,6 +106,34 @@ tasks.jar {
     }
 }
 
+// Collects the license files of the bundled libraries, from their jars or else from licenses/<group>.
+val bundledLicenses = tasks.register<Sync>("bundledLicenses") {
+    description = "Collects the licenses of the bundled libraries."
+    into(layout.buildDirectory.dir("bundled-licenses"))
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE // the same library for several platforms
+    from("licenses")
+    val licenseFile = Regex("(?i)META-INF/(license/)?(license|notice|al2|lgpl)[^/]*")
+    val missing = mutableListOf<String>()
+    configurations.runtimeClasspath.get().incoming.artifacts.artifacts.forEach { artifact ->
+        val id = artifact.id.componentIdentifier as ModuleComponentIdentifier
+        val inJar = ZipFile(artifact.file).use { jar ->
+            jar.stream().anyMatch { !it.isDirectory && licenseFile.matches(it.name) }
+        }
+        if (inJar) {
+            from(zipTree(artifact.file)) {
+                include { it.isDirectory || licenseFile.matches(it.path) }
+                includeEmptyDirs = false
+                eachFile { path = "${id.group}/${id.module}/" + path.removePrefix("META-INF/") }
+            }
+        } else if (!file("licenses/${id.group}").isDirectory) {
+            missing += id.displayName
+        }
+    }
+    doFirst {
+        check(missing.isEmpty()) { "Add the license files of $missing to licenses/<group>" }
+    }
+}
+
 // Lays out a directory suitable for the Kafka Connect `plugin.path`:
 //   build/connect-plugin/kafka-connect-azure-flow-logs/lib/*.jar
 val connectPlugin = tasks.register<Sync>("connectPlugin") {
@@ -115,6 +145,9 @@ val connectPlugin = tasks.register<Sync>("connectPlugin") {
         from(configurations.runtimeClasspath)
     }
     from("README.md", "LICENSE")
+    into("licenses") {
+        from(bundledLicenses)
+    }
 }
 
 val connectPluginZip = tasks.register<Zip>("connectPluginZip") {

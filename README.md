@@ -72,7 +72,7 @@ Build the plugin. This needs JDK 17, and also runs the tests:
 ./gradlew build
 ```
 
-Unzip `build/distributions/kafka-connect-azure-flow-logs-0.1.0.zip` into a directory on the workers' `plugin.path`, then create a connector from [`examples/connector.json`](examples/connector.json). Its `StringConverter` writes Azure's JSON unchanged; see [below](#with-or-without-a-schema) for the alternatives.
+The zip is then in `build/distributions`. Unzip it into a directory on the workers' `plugin.path`, then create a connector from [`examples/connector.json`](examples/connector.json). Its `StringConverter` writes Azure's JSON unchanged; see [below](#with-or-without-a-schema) for the alternatives.
 
 ## Records
 
@@ -178,4 +178,4 @@ Not tested on Azure yet: signing in with a connection string, managed identity, 
 
 ## License
 
-[MIT](LICENSE). Some of the records in the tests are adapted from the samples in Microsoft's documentation of [VNet](https://learn.microsoft.com/en-us/azure/network-watcher/vnet-flow-logs-overview) and [NSG](https://learn.microsoft.com/en-us/azure/network-watcher/nsg-flow-logs-overview) flow logs, © Microsoft, whose code samples are under the [MIT license](https://github.com/MicrosoftDocs/azure-docs/blob/main/LICENSE-CODE) too.
+[MIT](LICENSE). The libraries in the plugin zip have [their own licenses](licenses/README.md), which are included in it. Some of the records in the tests are adapted from the samples in Microsoft's documentation of [VNet](https://learn.microsoft.com/en-us/azure/network-watcher/vnet-flow-logs-overview) and [NSG](https://learn.microsoft.com/en-us/azure/network-watcher/nsg-flow-logs-overview) flow logs, © Microsoft, whose code samples are under the [MIT license](https://github.com/MicrosoftDocs/azure-docs/blob/main/LICENSE-CODE) too.
