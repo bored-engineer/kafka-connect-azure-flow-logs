@@ -66,7 +66,7 @@ It creates 32 partitions, the Standard tier's maximum. That caps the number of t
 
 If you set up the forwarding yourself, `PartitionKey` must be the dynamic value `data.url`. Without it, tasks can read the same blob at once and emit duplicates.
 
-Build the plugin. This needs JDK 17, and also runs the tests:
+Download the plugin zip from the [latest release](https://github.com/bored-engineer/kafka-connect-azure-flow-logs/releases/latest), or build it. Building needs JDK 17, and also runs the tests:
 
 ```bash
 ./gradlew build
@@ -175,6 +175,10 @@ In the automated tests:
 - NSG flow logs, but only with records based on Microsoft's documentation.
 
 Not tested on Azure yet: signing in with a connection string, managed identity, service principal, account key or SAS token; runs long enough to renew the sign-in token; and exactly-once delivery.
+
+## Releasing
+
+Set `version` in [`build.gradle.kts`](build.gradle.kts), commit, and push a tag of the same version, such as `v0.1.0`. GitHub Actions then runs all tests and publishes a release with the plugin zip. A tag with a hyphen, such as `v0.2.0-rc1`, becomes a pre-release.
 
 ## License
 
