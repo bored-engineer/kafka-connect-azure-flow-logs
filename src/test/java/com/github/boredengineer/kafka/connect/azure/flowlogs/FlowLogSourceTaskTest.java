@@ -7,6 +7,7 @@ import org.apache.kafka.clients.consumer.OffsetResetStrategy;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.config.ConfigException;
 import org.apache.kafka.common.errors.SaslAuthenticationException;
+import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.errors.ConnectException;
 import org.apache.kafka.connect.source.SourceRecord;
 import org.apache.kafka.connect.source.SourceTaskContext;
@@ -23,6 +24,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -264,8 +266,129 @@ class FlowLogSourceTaskTest {
         assertThrows(ConnectException.class, () -> task.poll());
     }
 
+    private static String ocsfRecord(int first, int count) {
+        List<String> tuples = new ArrayList<>();
+        for (int i = first; i < first + count; i++) {
+            tuples.add("\"" + (1663146003000L + i) + ",10.0.0.6,192.0.2.180,23956,443,6,O,B,NX,0,0,0,0\"");
+        }
+        return "{\"time\":\"2022-09-14T09:00:52Z\",\"flowRecords\":{\"flows\":[{\"flowGroups\":[{\"rule\":\"r\","
+                + "\"flowTuples\":[" + String.join(",", tuples) + "]}]}]}}";
+    }
+
+    /** Which flows the events are for, by the numbers given to {@link #ocsfRecord}. */
+    private static List<Integer> flows(List<SourceRecord> records) {
+        return new ArrayList<>(records.stream()
+                .map(r -> (int) (((Struct) r.value()).getInt64("time") - 1663146003000L)).toList());
+    }
+
+    private static List<Integer> range(int from, int to) {
+        return IntStream.range(from, to).boxed().toList();
+    }
+
+    @Test
+    void emitsOneOcsfEventPerFlow() throws Exception {
+        restart("output.format", "ocsf");
+        String first = ocsfRecord(0, 3);
+        event(URL, store.commitRecords(BLOB, List.of(first, ocsfRecord(3, 0), ocsfRecord(3, 2))));
+        List<SourceRecord> records = poll();
+        assertEquals(range(0, 5), flows(records));
+        assertEquals("flowLogResourceID=/S_RG/NW_FL/macAddress=0022/PT1H.json", records.get(1).key());
+        assertEquals(1663146003001L, records.get(1).timestamp());
+        assertEquals(12L, records.get(1).headers().lastWithName(FlowLogSourceTask.HEADER_OFFSET).value());
+        assertEquals(5, records.stream()
+                .map(r -> ((Struct) r.value()).getStruct("metadata").getString("uid")).distinct().count());
+
+        deliver(records.subList(0, 4));
+        assertEquals(0, finished());
+        deliver(records.subList(4, 5));
+        assertEquals(1, finished());
+    }
+
+    @Test
+    void resumesAfterAnyOcsfEvent() throws Exception {
+        long length = store.commitRecords(BLOB, List.of(ocsfRecord(0, 3), ocsfRecord(3, 3)));
+        List<String> uids = null;
+        for (int delivered = 0; delivered <= 6; delivered++) {
+            committed.clear();
+            restart("output.format", "ocsf");
+            event(URL, length);
+            List<SourceRecord> all = poll();
+            if (uids == null) uids = uids(all);
+            deliver(all.subList(0, delivered));
+            restart("output.format", "ocsf");
+            event(URL, length);
+            List<SourceRecord> rest = poll();
+            assertEquals(range(delivered, 6), flows(rest));
+            assertEquals(uids.subList(delivered, 6), uids(rest), "the same uid when read again");
+            deliver(rest);
+            assertEquals(1, finished());
+        }
+    }
+
+    private static List<String> uids(List<SourceRecord> records) {
+        return records.stream().map(r -> ((Struct) r.value()).getStruct("metadata").getString("uid")).toList();
+    }
+
+    @Test
+    void startsOverWhenTheBlobWasReplacedPartwayThroughARecord() throws Exception {
+        restart("output.format", "ocsf");
+        event(URL, store.commitRecords(BLOB, List.of(ocsfRecord(0, 1), ocsfRecord(1, 3))));
+        deliver(poll().subList(0, 2));
+        restart("output.format", "ocsf");
+        event(URL, store.commitRecords(BLOB, List.of(ocsfRecord(5, 4))));
+        assertEquals(range(5, 9), flows(poll()));
+    }
+
+    @Test
+    void losesNothingWhenTheFormatChangesPartwayThroughARecord() throws Exception {
+        String first = ocsfRecord(0, 3);
+        String second = ocsfRecord(3, 3);
+        long length = store.commitRecords(BLOB, List.of(first, second));
+        restart("output.format", "ocsf");
+        event(URL, length);
+        deliver(poll().subList(0, 4));
+        restart();
+        event(URL, length);
+        List<SourceRecord> raw = poll();
+        assertEquals(List.of(second), values(raw));
+        deliver(raw);
+        restart("output.format", "ocsf");
+        event(URL, store.commitRecords(BLOB, List.of(first, second, ocsfRecord(6, 2))));
+        assertEquals(range(6, 8), flows(poll()));
+    }
+
+    @Test
+    void splitsLargeRecordsOverSeveralPolls() throws Exception {
+        int count = FlowLogSourceTask.MAX_EVENTS_PER_POLL + 10;
+        restart("output.format", "ocsf");
+        event(URL, store.commitRecords(BLOB, List.of(ocsfRecord(0, 5), ocsfRecord(5, count))));
+        List<SourceRecord> first = poll();
+        assertEquals(range(0, FlowLogSourceTask.MAX_EVENTS_PER_POLL), flows(first));
+        deliver(first);
+        assertEquals(0, finished(), "the record is only partly split up");
+        List<SourceRecord> second = poll();
+        assertEquals(range(FlowLogSourceTask.MAX_EVENTS_PER_POLL, count + 5), flows(second));
+        deliver(second);
+        assertEquals(1, finished());
+    }
+
+    @Test
+    void skipsMalformedFlowsOnly() throws Exception {
+        restart("output.format", "ocsf");
+        String bad = ocsfRecord(1, 1).replace("[\"1663146003001", "[\"oops\",\"x,,,,,,,\",\"1663146003001")
+                .replace("0,0,0,0\"]", "0,0,0,0\",\"1,2\"]");
+        event(URL, store.commitRecords(BLOB, List.of(ocsfRecord(0, 1), bad, "{\"flowRecords\":nope}", ocsfRecord(2, 1))));
+        List<SourceRecord> records = poll();
+        assertEquals(range(0, 3), flows(records));
+        deliver(records);
+        assertEquals(1, finished());
+    }
+
     @Test
     void validatesConfiguration() {
+        assertThrows(ConfigException.class, () -> new FlowLogSourceConfig(config("output.format", "xml")));
+        assertThrows(ConfigException.class, () -> new FlowLogSourceConfig(config("output.format", "ocsf",
+                "value.converter", "org.apache.kafka.connect.storage.StringConverter")));
         assertThrows(ConfigException.class, () -> new FlowLogSourceConfig(config("azure.client.secret", "x")));
         assertThrows(ConfigException.class, () -> new FlowLogSourceConfig(
                 config("storage.account.key", "x", "storage.sas.token", "y")));

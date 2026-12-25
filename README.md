@@ -1,6 +1,6 @@
 # kafka-connect-azure-flow-logs
 
-A Kafka Connect source connector that streams Azure Network Watcher flow logs (VNet and NSG) into Kafka as they are written to Blob Storage. Each element of a blob's `records` array becomes one Kafka record, with its JSON unchanged.
+A Kafka Connect source connector that streams Azure Network Watcher flow logs (VNet and NSG) into Kafka as they are written to Blob Storage. Each element of a blob's `records` array becomes one Kafka record, with its JSON unchanged. Optionally, each flow becomes one [OCSF](#ocsf-output) event with a schema instead.
 
 ## Why flow logs need their own connector
 
@@ -50,7 +50,7 @@ Network Watcher sets the pace, with one commit per minute for each interface. In
 
 The event hub's partitions are divided among up to `tasks.max` tasks, so no two tasks read the same blob. The Connect workers need no inbound endpoint.
 
-The position in each blob is the Connect source offset, so the connector resumes there after a restart. Late, duplicate and merged events are harmless, because an event only means "this blob grew". Delivery is at-least-once, or exactly-once if the workers run with `exactly.once.source.support=enabled`.
+The position in each blob is the Connect source offset, down to the flow with OCSF output, so the connector resumes there after a restart. Late, duplicate and merged events are harmless, because an event only means "this blob grew". Delivery is at-least-once, or exactly-once if the workers run with `exactly.once.source.support=enabled`.
 
 ## Setup
 
@@ -77,15 +77,51 @@ Unzip `build/distributions/kafka-connect-azure-flow-logs-0.1.0.zip` into a direc
 | Part | Content |
 | --- | --- |
 | Key | Blob name without its `y=/m=/d=/h=/m=` part, so each interface's records stay in order in one partition |
-| Value | The flow log record's JSON, as a string. It still holds many flow tuples; they are not split up |
+| Value | The flow log record's JSON, as a string. It still holds many flow tuples; they are only split up with [OCSF output](#ocsf-output) |
 | Timestamp | The record's `time` field |
 | Headers | `azure.storage.account`, `azure.storage.container`, `azure.storage.blob`, `azure.storage.blob.offset` |
+
+## OCSF output
+
+With `output.format=ocsf`, the connector writes one [OCSF 1.3.0 Network Activity](https://schema.ocsf.io/1.3.0/classes/network_activity) event for each flow tuple, instead of the raw JSON. OCSF is a vendor-neutral schema for security events. Version 1.3.0 is used because it is the latest that [Amazon Security Lake accepts from custom sources](https://docs.aws.amazon.com/security-lake/latest/userguide/custom-sources.html).
+
+The events are Connect structs with a typed schema, so the value converter decides on the wire format. Use one that supports schemas, for example Avro with a schema registry, whose converter has to be installed on the workers:
+
+```json
+"output.format": "ocsf",
+"value.converter": "io.confluent.connect.avro.AvroConverter",
+"value.converter.schema.registry.url": "http://schema-registry:8081"
+```
+
+`JsonConverter` works too. With `value.converter.schemas.enable=false` it writes plain OCSF JSON, in which fields that aren't set are `null`. `StringConverter` doesn't work: the connector refuses it in its own configuration, but can't see it if it is the worker's default.
+
+The key and headers are the same as for raw records, and the timestamp is the flow's own time.
+
+| Azure | OCSF |
+| --- | --- |
+| State B, C, E | `activity_id` Open, Traffic, Close, with `action_id` and `disposition_id` Allowed |
+| Denied | `activity_id` Refuse, `action_id` Denied, `disposition_id` Blocked, as in [OCSF's mapping of AWS VPC flow logs](https://github.com/ocsf/examples/tree/main/mappings/markdown/AWS/v1.1.0/VPC%20Flowlogs) |
+| Version 1 NSG flow logs, which have no state | `activity_id` Traffic if allowed, Refuse if denied |
+| Source, destination, protocol, direction | `src_endpoint`, `dst_endpoint`, `connection_info` |
+| MAC address and target resource | `mac` and `vpc_uid`, `subnet_uid` or `interface_uid` of the endpoint that the flow was captured at |
+| Sent, received | `traffic.*_out`, `traffic.*_in`. They count since the flow's previous event, so sum them up |
+| Rule | `firewall_rule.name` |
+| Subscription | `cloud.account.uid` |
+| Record's `time` | `metadata.logged_time` |
+| Encryption, ACL, resource IDs, private link | `unmapped` |
+
+- **Duplicates.** `metadata.uid` identifies a flow event and stays the same if it is delivered again.
+- **Volume.** A raw record can hold thousands of flows, so expect many more, smaller records.
+- **Malformed flows** are logged and skipped.
+- **Switching formats** on a running connector continues where it was. A raw record that was only partly written as OCSF is written again as a whole. Use a new `topic`, so that the formats don't mix.
+- **Downgrading** to a version without OCSF output is safe in the same way.
 
 ## Configuration
 
 | Property | Default | |
 | --- | --- | --- |
 | `topic` | required | Kafka topic to write to |
+| `output.format` | `raw` | `raw`, or `ocsf` for [OCSF events](#ocsf-output) |
 | `eventhub.namespace` | required | `<name>.servicebus.windows.net`, Standard tier or above |
 | `eventhub.name` | required | Event hub that receives the events |
 | `eventhub.connection.string` | | Instead of Entra ID. Needs Listen rights |

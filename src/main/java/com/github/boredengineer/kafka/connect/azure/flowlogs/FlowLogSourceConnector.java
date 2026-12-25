@@ -17,8 +17,8 @@ import java.util.Map;
 import java.util.stream.Collectors;
 
 /**
- * Emits each record of Azure NSG / VNet flow logs as a Kafka record, as soon as Network Watcher commits
- * it to Blob Storage.
+ * Emits each record of Azure NSG / VNet flow logs as a Kafka record, or as one per flow, as soon as Network
+ * Watcher commits it to Blob Storage.
  */
 public class FlowLogSourceConnector extends SourceConnector {
 
@@ -77,7 +77,7 @@ public class FlowLogSourceConnector extends SourceConnector {
 
     @Override
     public ExactlyOnceSupport exactlyOnceSupport(Map<String, String> connectorConfig) {
-        // Each record carries the exact byte position to resume from, and no two tasks share a blob.
+        // Each record carries the exact position to resume from, and no two tasks share a blob.
         return ExactlyOnceSupport.SUPPORTED;
     }
 

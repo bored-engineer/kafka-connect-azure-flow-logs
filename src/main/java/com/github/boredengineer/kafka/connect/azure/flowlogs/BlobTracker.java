@@ -73,6 +73,14 @@ final class BlobTracker {
         settle(state);
     }
 
+    /**
+     * A record was split up, and this many of its parts are now also to be delivered. The record itself
+     * remains undelivered, until {@link #delivered} is called for it once it was split up completely.
+     */
+    synchronized void split(BlobRef blob, int parts) {
+        blobs.get(blob).undelivered += parts;
+    }
+
     /** One record of the blob was delivered to Kafka (or deliberately dropped by the worker). */
     synchronized void delivered(BlobRef blob) {
         State state = blobs.get(blob);

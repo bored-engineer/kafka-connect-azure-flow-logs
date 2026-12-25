@@ -13,6 +13,7 @@ import org.apache.kafka.clients.producer.RecordMetadata;
 import org.apache.kafka.common.KafkaException;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.connect.data.Schema;
+import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.errors.ConnectException;
 import org.apache.kafka.connect.errors.RetriableException;
 import org.apache.kafka.connect.header.ConnectHeaders;
@@ -26,8 +27,10 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeParseException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
@@ -41,7 +44,10 @@ import java.util.concurrent.Future;
 import java.util.concurrent.ThreadFactory;
 import java.util.regex.Pattern;
 
-/** Consumes blob events, reads the newly committed bytes of each blob and emits one record per flow log record. */
+/**
+ * Consumes blob events, reads the newly committed bytes of each blob and emits one record per flow log record
+ * or, as OCSF, one per flow tuple.
+ */
 public class FlowLogSourceTask extends SourceTask {
 
     private static final Logger log = LoggerFactory.getLogger(FlowLogSourceTask.class);
@@ -57,6 +63,8 @@ public class FlowLogSourceTask extends SourceTask {
     private static final long POLL_WAIT_MS = 1_000;
     private static final long COMMIT_INTERVAL_MS = 5_000;
     private static final Duration COMMIT_TIMEOUT = Duration.ofSeconds(4);
+    /** Bounds memory use, as an OCSF event takes many times the space of its flow tuple. */
+    static final int MAX_EVENTS_PER_POLL = 5_000;
     /** Flow log blobs roll over hourly, after which they are never written to again. */
     private static final long IDLE_BLOB_MS = Duration.ofHours(2).toMillis();
 
@@ -76,6 +84,22 @@ public class FlowLogSourceTask extends SourceTask {
     private final Map<BlobRef, Long> unread = new LinkedHashMap<>();
     /** Which blob each undelivered record came from. By identity, as records may be equal. */
     private final Map<SourceRecord, BlobRef> inFlight = Collections.synchronizedMap(new IdentityHashMap<>());
+    /** With OCSF, the flow log records that were read but not completely split up yet. */
+    private final Deque<Splitting> splitting = new ArrayDeque<>();
+
+    private static final class Splitting {
+        final BlobRef blob;
+        final FlowLogReader.FlowLogRecord record;
+        OcsfFlows flows; // parsed only once it is this record's turn
+        int next;
+        int malformed;
+
+        Splitting(BlobRef blob, FlowLogReader.FlowLogRecord record) {
+            this.blob = blob;
+            this.record = record;
+            this.next = record.before().flows();
+        }
+    }
 
     private Map<Integer, Long> committed = Map.of();
     private long lastCommit;
@@ -116,11 +140,15 @@ public class FlowLogSourceTask extends SourceTask {
     @Override
     public List<SourceRecord> poll() throws InterruptedException {
         commit(false);
-        long now = System.currentTimeMillis();
-        if (unread.values().stream().noneMatch(from -> from <= now)) {
-            accept(receive());
+        List<SourceRecord> records = List.of();
+        if (splitting.isEmpty()) {
+            long now = System.currentTimeMillis();
+            if (unread.values().stream().noneMatch(from -> from <= now)) {
+                accept(receive());
+            }
+            records = readBlobs();
         }
-        List<SourceRecord> records = readBlobs();
+        if (!splitting.isEmpty()) records = split();
         return records.isEmpty() ? null : records;
     }
 
@@ -248,12 +276,63 @@ public class FlowLogSourceTask extends SourceTask {
             tracker.read(blob, result.next(), result.records().size(), result.more());
             if (result.more()) unread.put(blob, now); // to the back of the queue, so other blobs get a turn
             for (FlowLogReader.FlowLogRecord record : result.records()) {
+                if (config.isOcsf()) {
+                    splitting.add(new Splitting(blob, record));
+                    continue;
+                }
                 SourceRecord sourceRecord = toSourceRecord(blob, record);
                 inFlight.put(sourceRecord, blob);
                 records.add(sourceRecord);
             }
         }
         if (failure != null) throw failure;
+        return records;
+    }
+
+    /** Converts the next flow tuples to OCSF events, resuming where the previous call stopped. */
+    private List<SourceRecord> split() {
+        List<SourceRecord> records = new ArrayList<>();
+        while (!splitting.isEmpty() && records.size() < MAX_EVENTS_PER_POLL) {
+            Splitting current = splitting.peek();
+            FlowLogReader.FlowLogRecord record = current.record;
+            long offset = record.before().position();
+            if (current.flows == null) {
+                try {
+                    current.flows = new OcsfFlows(record.buffer(), record.offset(), record.length(),
+                            current.blob + "@" + offset);
+                } catch (IOException e) {
+                    log.error("Skipping the record at {} of blob {}: it is not valid JSON", offset, current.blob, e);
+                }
+            }
+            int size = current.flows == null ? 0 : current.flows.size();
+            while (current.next < size && records.size() < MAX_EVENTS_PER_POLL) {
+                int index = current.next++;
+                Struct event;
+                try {
+                    event = current.flows.event(index);
+                } catch (IllegalArgumentException e) {
+                    if (current.malformed++ == 0) {
+                        log.error("Skipping flow tuple '{}' in the record at {} of blob {}: {}",
+                                current.flows.tuple(index), offset, current.blob, e.toString());
+                    }
+                    continue;
+                }
+                BlobPosition after = current.next == size ? record.after() : record.before().withFlows(current.next);
+                SourceRecord sourceRecord = toSourceRecord(
+                        current.blob, record, after, event.schema(), event, event.getInt64("time"));
+                tracker.split(current.blob, 1);
+                inFlight.put(sourceRecord, current.blob);
+                records.add(sourceRecord);
+            }
+            if (current.next >= size) {
+                if (current.malformed > 1) {
+                    log.error("Skipped {} malformed flow tuples in the record at {} of blob {}",
+                            current.malformed, offset, current.blob);
+                }
+                tracker.delivered(current.blob);
+                splitting.remove();
+            }
+        }
         return records;
     }
 
@@ -279,21 +358,27 @@ public class FlowLogSourceTask extends SourceTask {
     }
 
     private SourceRecord toSourceRecord(BlobRef blob, FlowLogReader.FlowLogRecord record) {
+        String json = new String(record.buffer(), record.offset(), record.length(), StandardCharsets.UTF_8);
+        return toSourceRecord(blob, record, record.after(), Schema.STRING_SCHEMA, json, recordTime(record));
+    }
+
+    private SourceRecord toSourceRecord(BlobRef blob, FlowLogReader.FlowLogRecord record, BlobPosition after,
+                                        Schema schema, Object value, Long timestamp) {
         ConnectHeaders headers = new ConnectHeaders();
         headers.addString(HEADER_ACCOUNT, blob.account());
         headers.addString(HEADER_CONTAINER, blob.container());
         headers.addString(HEADER_BLOB, blob.blobName());
-        headers.addLong(HEADER_OFFSET, record.after().position() - record.length());
+        headers.addLong(HEADER_OFFSET, record.before().position());
         return new SourceRecord(
                 blob.sourcePartition(),
-                record.after().toOffset(),
+                after.toOffset(),
                 topic,
                 null,
                 Schema.STRING_SCHEMA,
                 recordKey(blob),
-                Schema.STRING_SCHEMA,
-                new String(record.buffer(), record.offset(), record.length(), StandardCharsets.UTF_8),
-                recordTime(record),
+                schema,
+                value,
+                timestamp,
                 headers);
     }
 

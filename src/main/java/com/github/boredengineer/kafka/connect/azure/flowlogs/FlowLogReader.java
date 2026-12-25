@@ -19,8 +19,11 @@ final class FlowLogReader {
     private static final Logger log = LoggerFactory.getLogger(FlowLogReader.class);
     private static final int MAX_ATTEMPTS = 3;
 
-    /** A single flow log record and the position just after it. */
-    record FlowLogRecord(byte[] buffer, int offset, int length, BlobPosition after) {}
+    /**
+     * A single flow log record and the positions around it. {@code before} says how many of its flow tuples
+     * were already emitted.
+     */
+    record FlowLogRecord(byte[] buffer, int offset, int length, BlobPosition before, BlobPosition after) {}
 
     /**
      * @param records records found after the starting position, in blob order
@@ -85,6 +88,8 @@ final class FlowLogReader {
                     bytes,
                     Math.toIntExact(span.start() - start.position()),
                     span.length(),
+                    BlobPosition.at(span.start(), blocks)
+                            .withFlows(span.start() == start.position() ? start.flows() : 0),
                     BlobPosition.at(span.end(), blocks)));
         }
         BlobPosition next = parsed.position() == start.position() ? start : BlobPosition.at(parsed.position(), blocks);

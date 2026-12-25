@@ -18,6 +18,7 @@ import org.apache.kafka.common.config.types.Password;
 import org.apache.kafka.common.security.oauthbearer.OAuthBearerLoginModule;
 import org.apache.kafka.common.security.plain.PlainLoginModule;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
+import org.apache.kafka.connect.storage.StringConverter;
 
 import java.net.URI;
 import java.time.Duration;
@@ -33,6 +34,9 @@ import java.util.UUID;
 public final class FlowLogSourceConfig extends AbstractConfig {
 
     static final String TOPIC = "topic";
+    static final String OUTPUT_FORMAT = "output.format";
+    static final String FORMAT_RAW = "raw";
+    static final String FORMAT_OCSF = "ocsf";
     static final String EVENTHUB_NAMESPACE = "eventhub.namespace";
     static final String EVENTHUB_NAME = "eventhub.name";
     static final String EVENTHUB_CONNECTION_STRING = "eventhub.connection.string";
@@ -56,6 +60,10 @@ public final class FlowLogSourceConfig extends AbstractConfig {
     static final ConfigDef CONFIG_DEF = new ConfigDef()
             .define(TOPIC, Type.STRING, ConfigDef.NO_DEFAULT_VALUE, new ConfigDef.NonEmptyString(), Importance.HIGH,
                     "Kafka topic to write flow log records to.")
+            .define(OUTPUT_FORMAT, Type.STRING, FORMAT_RAW, ConfigDef.ValidString.in(FORMAT_RAW, FORMAT_OCSF),
+                    Importance.MEDIUM, "What to write: 'raw' for each flow log record's JSON unchanged, as a string, "
+                            + "or 'ocsf' for one OCSF " + OcsfSchema.VERSION + " Network Activity event per flow "
+                            + "tuple, with a schema.")
             .define(EVENTHUB_NAMESPACE, Type.STRING, ConfigDef.NO_DEFAULT_VALUE, new ConfigDef.NonEmptyString(),
                     Importance.HIGH, "Host name of the Event Hubs namespace, e.g. my-namespace.servicebus.windows.net. "
                             + "Needs the Standard tier or above.")
@@ -109,6 +117,15 @@ public final class FlowLogSourceConfig extends AbstractConfig {
             throw new ConfigException(
                     AZURE_CLIENT_SECRET + " requires " + AZURE_CLIENT_ID + " and " + AZURE_TENANT_ID);
         }
+        // It would silently write Java's string representation of the events.
+        if (isOcsf() && StringConverter.class.getName().equals(props.get("value.converter"))) {
+            throw new ConfigException(OUTPUT_FORMAT + "=" + FORMAT_OCSF
+                    + " needs a value.converter that supports schemas, such as an Avro converter or JsonConverter");
+        }
+    }
+
+    boolean isOcsf() {
+        return FORMAT_OCSF.equals(getString(OUTPUT_FORMAT));
     }
 
     Set<String> containers() {

@@ -5,10 +5,14 @@ import org.apache.kafka.clients.admin.OffsetSpec;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.connect.data.Struct;
+import org.apache.kafka.connect.json.JsonConverter;
 import org.apache.kafka.connect.runtime.WorkerConfig;
 import org.apache.kafka.connect.runtime.distributed.DistributedConfig;
 import org.apache.kafka.connect.storage.StringConverter;
 import org.apache.kafka.connect.util.clusters.EmbeddedConnectCluster;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -21,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.function.BooleanSupplier;
+import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -93,9 +98,8 @@ class EndToEndTest {
         connect.assertions().assertConnectorAndExactlyNumTasksAreRunning("flowlog", tasks, "tasks should run");
     }
 
-    @ParameterizedTest
-    @ValueSource(strings = {"disabled", "enabled"})
-    void streamsNewBlocksWithoutLossOrDuplicates(String exactlyOnce) throws Exception {
+    /** Starts a cluster and a connector with one task, whose configuration is returned. */
+    private Map<String, String> startConnector(String exactlyOnce, Map<String, String> overrides) throws Exception {
         Properties brokerProps = new Properties();
         brokerProps.put("transaction.state.log.replication.factor", "1");
         brokerProps.put("transaction.state.log.min.isr", "1");
@@ -107,61 +111,94 @@ class EndToEndTest {
                 .brokerProps(brokerProps)
                 .build();
         azure = new FakeAzure();
-        try {
-            connect.start();
-            connect.kafka().createTopic("flows", 1);
-            connect.kafka().createTopic("eventhub", PARTITIONS);
-            Map<String, String> config = new HashMap<>();
-            config.put("connector.class", FlowLogSourceConnector.class.getName());
-            config.put("tasks.max", "1");
-            config.put("key.converter", StringConverter.class.getName());
-            config.put("value.converter", StringConverter.class.getName());
-            config.put("topic", "flows");
-            config.put("eventhub.namespace", connect.kafka().bootstrapServers());
-            config.put("eventhub.name", "eventhub");
-            config.put("eventhub.connection.string", "unused");
-            config.put("eventhub.consumer.security.protocol", "PLAINTEXT");
-            config.put("storage.account.key", Base64.getEncoder().encodeToString("secret".getBytes()));
-            config.put("storage.allowed.hosts", azure.storageHost());
-            connect.configureConnector("flowlog", config);
-            connect.assertions().assertConnectorAndExactlyNumTasksAreRunning("flowlog", 1, "task should start");
+        connect.start();
+        connect.kafka().createTopic("flows", 1);
+        connect.kafka().createTopic("eventhub", PARTITIONS);
+        Map<String, String> config = new HashMap<>();
+        config.put("connector.class", FlowLogSourceConnector.class.getName());
+        config.put("tasks.max", "1");
+        config.put("key.converter", StringConverter.class.getName());
+        config.put("value.converter", StringConverter.class.getName());
+        config.put("topic", "flows");
+        config.put("eventhub.namespace", connect.kafka().bootstrapServers());
+        config.put("eventhub.name", "eventhub");
+        config.put("eventhub.connection.string", "unused");
+        config.put("eventhub.consumer.security.protocol", "PLAINTEXT");
+        config.put("storage.account.key", Base64.getEncoder().encodeToString("secret".getBytes()));
+        config.put("storage.allowed.hosts", azure.storageHost());
+        config.putAll(overrides);
+        connect.configureConnector("flowlog", config);
+        connect.assertions().assertConnectorAndExactlyNumTasksAreRunning("flowlog", 1, "task should start");
+        return config;
+    }
 
-            write(BLOB, records(2));
-            assertEquals(records(2), consume(connect, 2));
+    @AfterEach
+    void stop() {
+        if (connect != null) connect.stop();
+        if (azure != null) azure.close();
+    }
 
-            // The next minute only the new block is downloaded.
-            write(BLOB, records(3));
-            assertEquals(records(3), consume(connect, 3));
-            long consumed = "{\"records\":[".length() + String.join(",", records(2)).length();
-            assertTrue(azure.ranges.get(azure.ranges.size() - 1).startsWith("bytes=" + consumed + "-"),
-                    azure.ranges.toString());
-            eventually("events finished", this::caughtUp);
+    /** With more flows in a record than a task emits at once, and a restart in between. */
+    @Test
+    void writesOcsfEventsWithTheirSchema() throws Exception {
+        startConnector("enabled", Map.of(
+                "output.format", "ocsf", "value.converter", JsonConverter.class.getName()));
+        int count = FlowLogSourceTask.MAX_EVENTS_PER_POLL + 1_000;
+        write(BLOB, List.of(OcsfFlowsTest.vnetRecord(0, count)));
+        eventually("events finished", this::caughtUp);
+        stopConnector();
+        write(BLOB, List.of(OcsfFlowsTest.vnetRecord(0, count), OcsfFlowsTest.vnetRecord(count, 10)));
+        resumeConnector(1);
+        eventually("events finished", this::caughtUp);
 
-            // Written while the connector is down; picked up from the committed offsets after a restart.
+        JsonConverter converter = new JsonConverter();
+        converter.configure(Map.of(), false);
+        List<Integer> ports = new ArrayList<>();
+        for (ConsumerRecord<byte[], byte[]> r : connect.kafka().consumeAll(10_000, "flows")) {
+            Struct event = (Struct) converter.toConnectData("flows", r.value()).value();
+            assertEquals(OcsfSchema.NETWORK_ACTIVITY.name(), event.schema().name());
+            ports.add(event.getStruct("src_endpoint").getInt32("port"));
+        }
+        assertEquals(IntStream.range(0, count + 10).boxed().toList(), ports);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"disabled", "enabled"})
+    void streamsNewBlocksWithoutLossOrDuplicates(String exactlyOnce) throws Exception {
+        Map<String, String> config = startConnector(exactlyOnce, Map.of());
+
+        write(BLOB, records(2));
+        assertEquals(records(2), consume(connect, 2));
+
+        // The next minute only the new block is downloaded.
+        write(BLOB, records(3));
+        assertEquals(records(3), consume(connect, 3));
+        long consumed = "{\"records\":[".length() + String.join(",", records(2)).length();
+        assertTrue(azure.ranges.get(azure.ranges.size() - 1).startsWith("bytes=" + consumed + "-"),
+                azure.ranges.toString());
+        eventually("events finished", this::caughtUp);
+
+        // Written while the connector is down; picked up from the committed offsets after a restart.
+        stopConnector();
+        write(BLOB, records(5));
+        resumeConnector(1);
+        assertEquals(records(5), consume(connect, 5));
+
+        // Many interfaces, spread over several tasks, with the number of tasks changing in between.
+        int interfaces = 16;
+        int expected = 5;
+        for (int[] step : new int[][] {{2, 1}, {1, 2}, {8, 3}}) {
             stopConnector();
-            write(BLOB, records(5));
-            resumeConnector(1);
-            assertEquals(records(5), consume(connect, 5));
-
-            // Many interfaces, spread over several tasks, with the number of tasks changing in between.
-            int interfaces = 16;
-            int expected = 5;
-            for (int[] step : new int[][] {{2, 1}, {1, 2}, {8, 3}}) {
-                stopConnector();
-                config.put("tasks.max", String.valueOf(step[0]));
-                connect.configureConnector("flowlog", config);
-                for (int i = 0; i < interfaces; i++) {
-                    write(BLOB.replace("0022", String.format("00FF%X", i)), records(step[1]));
-                }
-                resumeConnector(Math.min(step[0], PARTITIONS));
-                eventually("events finished", this::caughtUp);
-                expected += interfaces;
-                assertEquals(expected, connect.kafka().consumeAll(10_000, "flows").count(),
-                        "each record exactly once with tasks.max=" + step[0]);
+            config.put("tasks.max", String.valueOf(step[0]));
+            connect.configureConnector("flowlog", config);
+            for (int i = 0; i < interfaces; i++) {
+                write(BLOB.replace("0022", String.format("00FF%X", i)), records(step[1]));
             }
-        } finally {
-            connect.stop();
-            azure.close();
+            resumeConnector(Math.min(step[0], PARTITIONS));
+            eventually("events finished", this::caughtUp);
+            expected += interfaces;
+            assertEquals(expected, connect.kafka().consumeAll(10_000, "flows").count(),
+                    "each record exactly once with tasks.max=" + step[0]);
         }
     }
 }
