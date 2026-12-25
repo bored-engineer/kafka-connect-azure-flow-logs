@@ -18,7 +18,7 @@ repositories {
 val kafkaVersion = "3.9.2"
 val confluentVersion = "7.9.11" // the release for Kafka 3.9
 val azureVersion = "1.3.10"
-val junitVersion = "5.14.5"
+val junitVersion = "6.1.3"
 
 dependencies {
     // Provided by the Kafka Connect runtime; never bundle these.
@@ -41,7 +41,7 @@ dependencies {
     testImplementation(platform("org.junit:junit-bom:$junitVersion"))
     testImplementation("org.junit.jupiter:junit-jupiter")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
-    testRuntimeOnly("org.slf4j:slf4j-simple:1.7.36")
+    testRuntimeOnly("org.slf4j:slf4j-simple:2.0.20")
 }
 
 java {
@@ -71,7 +71,7 @@ dependencies {
     implementation(platform("org.junit:junit-bom:$junitVersion"))
     implementation("org.junit.jupiter:junit-jupiter")
     converterTest.runtimeOnlyConfigurationName("org.junit.platform:junit-platform-launcher")
-    converterTest.runtimeOnlyConfigurationName("org.slf4j:slf4j-simple:1.7.36")
+    converterTest.runtimeOnlyConfigurationName("org.slf4j:slf4j-simple:2.0.20")
 }
 
 tasks.withType<JavaCompile>().configureEach {
