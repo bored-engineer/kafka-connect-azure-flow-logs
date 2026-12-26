@@ -21,11 +21,20 @@ final class FakeBlobStore implements BlobStore {
 
     /** Put Block List, returning the new size of the blob. */
     synchronized long commit(BlobRef blob, String... blocks) {
+        return commit(blob, false, blocks);
+    }
+
+    synchronized long replaceWithSameBlockIds(BlobRef blob, String... blocks) {
+        return commit(blob, true, blocks);
+    }
+
+    private long commit(BlobRef blob, boolean reuseIds, String... blocks) {
         Blob old = blobs.get(blob);
         List<Block> list = new ArrayList<>();
         for (int i = 0; i < blocks.length; i++) {
             byte[] data = blocks[i].getBytes(StandardCharsets.UTF_8);
-            list.add(new Block("block-" + i + "-" + Arrays.hashCode(data), data));
+            String id = reuseIds ? old.blocks.get(i).id : "block-" + i + "-" + Arrays.hashCode(data);
+            list.add(new Block(id, data));
         }
         blobs.put(blob, new Blob(old == null ? 1 : old.version + 1, list));
         return list.stream().mapToLong(b -> b.data.length).sum();

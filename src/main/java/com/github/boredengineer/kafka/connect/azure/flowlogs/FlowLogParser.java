@@ -65,6 +65,7 @@ final class FlowLogParser {
         boolean footer = false;
         while (true) {
             i = skipSeparators(buf, i);
+            position = base + i;
             if (i >= buf.length) {
                 break;
             }
@@ -84,7 +85,6 @@ final class FlowLogParser {
             }
             records.add(new Span(base + i, base + end));
             i = end;
-            position = base + end;
         }
         return new Result(records, position, footer);
     }

@@ -35,6 +35,7 @@ public final class FlowLogSourceConfig extends AbstractConfig {
 
     static final String TOPIC = "topic";
     static final String OUTPUT_FORMAT = "output.format";
+    static final String MALFORMED_DATA_POLICY = "malformed.data.policy";
     static final String FORMAT_RAW = "raw";
     static final String FORMAT_OCSF = "ocsf";
     static final String EVENTHUB_NAMESPACE = "eventhub.namespace";
@@ -43,6 +44,8 @@ public final class FlowLogSourceConfig extends AbstractConfig {
     static final String EVENTHUB_GROUP_ID = "eventhub.group.id";
     static final String EVENTHUB_AUTO_OFFSET_RESET = "eventhub.auto.offset.reset";
     static final String EVENTHUB_CONSUMER_PREFIX = "eventhub.consumer.";
+    private static final String EVENTHUB_ENABLE_AUTO_COMMIT =
+            EVENTHUB_CONSUMER_PREFIX + ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG;
     /** Internal: which partitions a task reads. Set by the connector. */
     static final String TASK_PARTITIONS = "task.eventhub.partitions";
     static final String STORAGE_CONTAINERS = "storage.containers";
@@ -64,6 +67,9 @@ public final class FlowLogSourceConfig extends AbstractConfig {
                     Importance.MEDIUM, "What to write: 'raw' for each flow log record as Azure structures it, "
                             + "or 'ocsf' for one OCSF " + OcsfSchema.VERSION + " Network Activity event per flow "
                             + "tuple. Both have a schema, and the value.converter decides whether to write it.")
+            .define(MALFORMED_DATA_POLICY, Type.STRING, "skip", ConfigDef.ValidString.in("skip", "fail"),
+                    Importance.MEDIUM, "How to handle malformed Event Hubs JSON, flow log blobs and records, "
+                            + "and OCSF tuples. 'skip' keeps the default handling. 'fail' stops the task.")
             .define(EVENTHUB_NAMESPACE, Type.STRING, ConfigDef.NO_DEFAULT_VALUE, new ConfigDef.NonEmptyString(),
                     Importance.HIGH, "Host name of the Event Hubs namespace, e.g. my-namespace.servicebus.windows.net. "
                             + "Needs the Standard tier or above.")
@@ -77,6 +83,11 @@ public final class FlowLogSourceConfig extends AbstractConfig {
             .define(EVENTHUB_AUTO_OFFSET_RESET, Type.STRING, "earliest",
                     ConfigDef.ValidString.in("earliest", "latest"), Importance.LOW,
                     "Where to start in the event hub if the consumer group has no stored progress.")
+            .define(EVENTHUB_ENABLE_AUTO_COMMIT, Type.BOOLEAN, false, (name, value) -> {
+                if (Boolean.TRUE.equals(value)) {
+                    throw new ConfigException(name, value, "The connector commits events after their records are delivered");
+                }
+            }, Importance.LOW, "Must be false. The connector manages Event Hubs offsets.")
             .define(STORAGE_CONTAINERS, Type.LIST,
                     "insights-logs-flowlogflowevent,insights-logs-networksecuritygroupflowevent", Importance.MEDIUM,
                     "Containers holding flow logs. Events for any other container are ignored.")
@@ -93,8 +104,8 @@ public final class FlowLogSourceConfig extends AbstractConfig {
             .define(READ_THREADS, Type.INT, 8, Range.between(1, 256), Importance.MEDIUM,
                     "Number of blobs to read in parallel.")
             .define(READ_MAX_BYTES, Type.INT, 8 * 1024 * 1024, Range.between(1024, 512 * 1024 * 1024),
-                    Importance.LOW, "Maximum bytes to read from a blob at once. Larger backlogs are read in several "
-                            + "steps. Up to read.threads times this much is buffered.")
+                    Importance.LOW, "Maximum bytes in a single blob read. Larger backlogs are read in several steps. "
+                            + "A single record must fit in this limit or the task fails.")
             .define(READ_RETRY_MS, Type.LONG, 10_000L, Range.atLeast(1), Importance.LOW,
                     "How long to wait before retrying a blob that could not be read.")
             .define(AZURE_TENANT_ID, Type.STRING, null, Importance.MEDIUM,
@@ -126,6 +137,10 @@ public final class FlowLogSourceConfig extends AbstractConfig {
 
     boolean isOcsf() {
         return FORMAT_OCSF.equals(getString(OUTPUT_FORMAT));
+    }
+
+    boolean failOnMalformed() {
+        return "fail".equals(getString(MALFORMED_DATA_POLICY));
     }
 
     Set<String> containers() {
@@ -168,7 +183,6 @@ public final class FlowLogSourceConfig extends AbstractConfig {
         Map<String, Object> props = new HashMap<>();
         props.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, host.equals(namespace) ? host + ":9093" : namespace);
         props.put(ConsumerConfig.GROUP_ID_CONFIG, getString(EVENTHUB_GROUP_ID));
-        props.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false);
         props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, getString(EVENTHUB_AUTO_OFFSET_RESET));
         props.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class);
         props.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class);
@@ -194,6 +208,7 @@ public final class FlowLogSourceConfig extends AbstractConfig {
             props.put(EntraLoginCallbackHandler.SCOPE, "https://" + host + "/.default");
         }
         props.putAll(originalsWithPrefix(EVENTHUB_CONSUMER_PREFIX));
+        props.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false);
         return new KafkaConsumer<>(props);
     }
 

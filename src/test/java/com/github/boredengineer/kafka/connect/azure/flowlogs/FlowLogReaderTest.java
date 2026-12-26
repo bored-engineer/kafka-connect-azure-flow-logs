@@ -54,7 +54,7 @@ class FlowLogReaderTest {
         List<String> expected = new ArrayList<>();
         for (int i = 0; i < 50; i++) expected.add("{\"n\":\"" + "x".repeat(i * 7) + "\"}");
         store.commitRecords(BLOB, expected);
-        for (int maxBytes : new int[] {1, 13, 64, 1000}) {
+        for (int maxBytes : new int[] {351, 400, 1000}) {
             FlowLogReader small = new FlowLogReader(store, maxBytes);
             List<String> actual = new ArrayList<>();
             BlobPosition position = BlobPosition.START;
@@ -69,11 +69,46 @@ class FlowLogReaderTest {
     }
 
     @Test
+    void readsARecordExactlyAsLargeAsTheLimit() {
+        int limit = 64;
+        String record = "{\"data\":\"" + "x".repeat(limit - 11) + "\"}";
+        assertEquals(limit, record.length());
+        store.commitRecords(BLOB, List.of(A, record));
+        FlowLogReader small = new FlowLogReader(store, limit);
+
+        FlowLogReader.ReadResult first = small.read(BLOB, BlobPosition.START);
+        assertEquals(List.of(A), text(first));
+        FlowLogReader.ReadResult second = small.read(BLOB, first.next());
+        assertEquals(List.of(record), text(second));
+        assertTrue(second.more());
+        assertFalse(small.read(BLOB, second.next()).more());
+    }
+
+    @Test
+    void stopsAtTheReadLimitForAnOversizedRecord() {
+        store.commitRecords(BLOB, List.of(A, "{\"data\":\"" + "x".repeat(300) + "\"}"));
+        FlowLogReader small = new FlowLogReader(store, 64);
+        FlowLogReader.ReadResult first = small.read(BLOB, BlobPosition.START);
+        assertEquals(List.of(A), text(first));
+        assertThrows(FlowLogReader.ReadLimitException.class, () -> small.read(BLOB, first.next()));
+        assertEquals(2, store.reads);
+    }
+
+    @Test
     void startsOverWhenTheBlobWasReplaced() {
         store.commitRecords(BLOB, List.of(A, B));
         BlobPosition position = reader.read(BLOB, BlobPosition.START).next();
         store.commitRecords(BLOB, List.of(C));
         assertEquals(List.of(C), text(reader.read(BLOB, position)));
+    }
+
+    @Test
+    void detectsAnEarlierChangedBlockEvenWhenTheLastReadBlockMatches() {
+        store.commitRecords(BLOB, List.of(A, C));
+        BlobPosition position = BlobPosition.fromOffset(reader.read(BLOB, BlobPosition.START).next().toOffset());
+        String replacement = A.replace("1", "4");
+        store.commitRecords(BLOB, List.of(replacement, C, B));
+        assertEquals(List.of(replacement, C, B), text(reader.read(BLOB, position)));
     }
 
     @Test

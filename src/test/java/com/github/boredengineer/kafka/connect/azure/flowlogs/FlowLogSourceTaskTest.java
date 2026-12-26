@@ -7,6 +7,9 @@ import org.apache.kafka.clients.consumer.OffsetResetStrategy;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.config.ConfigException;
 import org.apache.kafka.common.errors.SaslAuthenticationException;
+import org.apache.kafka.common.errors.TimeoutException;
+import org.apache.kafka.common.header.internals.RecordHeaders;
+import org.apache.kafka.common.record.TimestampType;
 import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.errors.ConnectException;
 import org.apache.kafka.connect.source.SourceRecord;
@@ -16,19 +19,24 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import javax.management.ObjectName;
+import java.lang.management.ManagementFactory;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class FlowLogSourceTaskTest {
 
@@ -42,6 +50,7 @@ class FlowLogSourceTaskTest {
     private final FakeBlobStore store = new FakeBlobStore();
     private final Map<Map<String, ?>, Map<String, Object>> committed = new HashMap<>();
     private MockConsumer<byte[], byte[]> eventHub;
+    private boolean failCommits;
     private long nextOffset;
     private FlowLogSourceTask task;
 
@@ -63,7 +72,13 @@ class FlowLogSourceTaskTest {
 
     private void start(Map<String, String> props) {
         nextOffset = 0;
-        eventHub = new MockConsumer<>(OffsetResetStrategy.EARLIEST);
+        eventHub = new MockConsumer<>(OffsetResetStrategy.EARLIEST) {
+            @Override
+            public void commitSync(Map<TopicPartition, OffsetAndMetadata> offsets, Duration timeout) {
+                if (failCommits) throw new TimeoutException("commit failed");
+                super.commitSync(offsets, timeout);
+            }
+        };
         eventHub.updateBeginningOffsets(Map.of(PARTITION, 0L));
         task = new FlowLogSourceTask();
         task.initialize(new SourceTaskContext() {
@@ -112,7 +127,18 @@ class FlowLogSourceTaskTest {
     }
 
     private void message(String value) {
-        eventHub.addRecord(new ConsumerRecord<>("hub", 3, nextOffset++, null, value.getBytes(StandardCharsets.UTF_8)));
+        message(value, ConsumerRecord.NO_TIMESTAMP);
+    }
+
+    private void message(String value, long timestamp) {
+        byte[] data = value.getBytes(StandardCharsets.UTF_8);
+        eventHub.addRecord(new ConsumerRecord<>("hub", 3, nextOffset++, timestamp, TimestampType.CREATE_TIME,
+                -1, data.length, null, data, new RecordHeaders(), Optional.empty()));
+    }
+
+    private static long metric(String name) throws Exception {
+        ObjectName bean = new ObjectName(FlowLogMetrics.DOMAIN + ":type=source-task-metrics,connector=hub,partitions=3");
+        return (Long) ManagementFactory.getPlatformMBeanServer().getAttribute(bean, name);
     }
 
     /** How many messages the task considers finished. */
@@ -166,7 +192,6 @@ class FlowLogSourceTaskTest {
         // A duplicate event while the records are still in flight must not be finished early either.
         event(URL, length);
         assertEquals(List.of(), poll());
-        assertEquals(1, store.reads, "the duplicate needs no storage request");
         deliver(records.subList(0, 1));
         assertEquals(0, finished());
         deliver(records.subList(1, 2));
@@ -209,6 +234,27 @@ class FlowLogSourceTaskTest {
     }
 
     @Test
+    void readsSameLengthReplacement() throws Exception {
+        long first = store.commitRecords(BLOB, List.of(record(1)));
+        event(URL, first);
+        deliver(poll());
+        restart();
+        long second = store.replaceWithSameBlockIds(BLOB, "{\"records\":[", record(2), "]}");
+        assertEquals(first, second);
+        event(URL, second);
+        assertEquals(List.of(record(2)), values(poll()));
+    }
+
+    @Test
+    void leavesOversizedRecordEventUncommitted() throws Exception {
+        restart("read.max.bytes", "1024");
+        event(URL, store.commitRecords(BLOB, List.of(record(1), "{\"data\":\"" + "x".repeat(2048) + "\"}")));
+        deliver(poll());
+        assertTrue(assertThrows(ConnectException.class, this::poll).getMessage().contains("read.max.bytes=1024"));
+        assertEquals(0, finished());
+    }
+
+    @Test
     void readsLargeBacklogBeforeFinishingTheEvent() throws Exception {
         restart("read.max.bytes", "1024");
         List<String> expected = new ArrayList<>();
@@ -247,6 +293,7 @@ class FlowLogSourceTaskTest {
         event(URL, store.commit(BLOB, "not a flow log"));
         assertEquals(List.of(), poll());
         assertEquals(2, finished());
+        assertEquals(2, metric("skipped-blobs-total"));
     }
 
     @Test
@@ -256,6 +303,7 @@ class FlowLogSourceTaskTest {
         store.failure = new IllegalStateException("storage is down");
         assertEquals(List.of(), poll());
         assertEquals(0, finished());
+        assertEquals(1, metric("blob-read-retries-total"));
         store.failure = null;
         Thread.sleep(150);
         assertEquals(List.of(record(1)), values(poll()));
@@ -265,6 +313,60 @@ class FlowLogSourceTaskTest {
     void failsWhenEventHubsRefusesAccess() {
         eventHub.setPollException(new SaslAuthenticationException("denied"));
         assertThrows(ConnectException.class, () -> task.poll());
+    }
+
+    @Test
+    void reportsEventAgeAndCommitFailures() throws Exception {
+        store.commitRecords(BLOB, List.of(record(1)));
+        message("{\"eventType\":\"Microsoft.Storage.BlobCreated\",\"data\":{\"url\":\"" + URL + "\"}}",
+                System.currentTimeMillis() - 3_000);
+        assertEquals(0, metric("oldest-unfinished-event-age-ms"));
+        List<SourceRecord> records = poll();
+        assertTrue(metric("oldest-unfinished-event-age-ms") >= 3_000);
+        deliver(records);
+        assertEquals(0, metric("oldest-unfinished-event-age-ms"));
+        failCommits = true;
+        assertEquals(0, finished());
+        assertEquals(1, metric("eventhub-commit-failures-total"));
+        failCommits = false;
+        assertEquals(1, finished());
+    }
+
+    @Test
+    void failsWithoutCommittingMalformedEventMessages() throws Exception {
+        restart("malformed.data.policy", "fail");
+        message("not JSON");
+        assertThrows(ConnectException.class, this::poll);
+        assertEquals(0, finished());
+        assertEquals(1, metric("malformed-event-messages-total"));
+    }
+
+    @Test
+    void failsWithoutCommittingATruncatedBlob() throws Exception {
+        restart("malformed.data.policy", "fail");
+        event(URL, store.commit(BLOB, "{\"records\":[", record(1)));
+        assertThrows(ConnectException.class, this::poll);
+        assertEquals(0, finished());
+        assertEquals(0, metric("skipped-blobs-total"));
+    }
+
+    @Test
+    void failsWithoutCommittingAnInvalidRawRecord() throws Exception {
+        restart("malformed.data.policy", "fail");
+        event(URL, store.commitRecords(BLOB, List.of("{\"time\":oops}")));
+        assertThrows(ConnectException.class, this::poll);
+        assertEquals(0, finished());
+        assertEquals(1, metric("malformed-records-total"));
+    }
+
+    @Test
+    void failsWithoutCommittingAMalformedOcsfTuple() throws Exception {
+        restart("output.format", "ocsf", "malformed.data.policy", "fail");
+        String bad = ocsfRecord(1, 1).replace("1663146003001", "oops");
+        event(URL, store.commitRecords(BLOB, List.of(bad)));
+        assertThrows(ConnectException.class, this::poll);
+        assertEquals(0, finished());
+        assertEquals(0, metric("skipped-tuples-total"));
     }
 
     private static String ocsfRecord(int first, int count) {
@@ -341,6 +443,30 @@ class FlowLogSourceTaskTest {
     }
 
     @Test
+    void readsReplacementOfPartiallyEmittedFirstRecord() throws Exception {
+        restart("output.format", "ocsf");
+        event(URL, store.commitRecords(BLOB, List.of(ocsfRecord(0, 3))));
+        deliver(poll().subList(0, 1));
+        restart("output.format", "ocsf");
+        event(URL, store.commitRecords(BLOB, List.of(ocsfRecord(5, 4))));
+        assertEquals(range(5, 9), flows(poll()));
+    }
+
+    @Test
+    void replaysAnUnverifiableLegacyPartialOffset() throws Exception {
+        restart("output.format", "ocsf");
+        long length = store.commitRecords(BLOB, List.of(ocsfRecord(0, 3)));
+        event(URL, length);
+        deliver(poll().subList(0, 1));
+        BlobPosition offset = BlobPosition.fromOffset(committed.get(BLOB.sourcePartition()));
+        BlobPosition legacy = new BlobPosition(offset.position(), offset.blockCount(), offset.lastBlockId(), offset.flows());
+        committed.put(BLOB.sourcePartition(), legacy.toOffset());
+        restart("output.format", "ocsf");
+        event(URL, length);
+        assertEquals(range(0, 3), flows(poll()));
+    }
+
+    @Test
     void losesNothingWhenTheFormatChangesPartwayThroughARecord() throws Exception {
         String first = ocsfRecord(0, 3);
         String second = ocsfRecord(3, 3);
@@ -383,6 +509,8 @@ class FlowLogSourceTaskTest {
         assertEquals(range(0, 3), flows(records));
         deliver(records);
         assertEquals(1, finished());
+        assertEquals(3, metric("skipped-tuples-total"));
+        assertEquals(1, metric("malformed-records-total"));
     }
 
     @Test
@@ -393,5 +521,9 @@ class FlowLogSourceTaskTest {
         assertThrows(ConfigException.class, () -> new FlowLogSourceConfig(config("azure.client.secret", "x")));
         assertThrows(ConfigException.class, () -> new FlowLogSourceConfig(
                 config("storage.account.key", "x", "storage.sas.token", "y")));
+        assertThrows(ConfigException.class, () -> new FlowLogSourceConfig(
+                config("eventhub.consumer.enable.auto.commit", "TRUE")));
+        new FlowLogSourceConfig(config("eventhub.consumer.enable.auto.commit", "false"));
+        assertThrows(ConfigException.class, () -> new FlowLogSourceConfig(config("malformed.data.policy", "other")));
     }
 }

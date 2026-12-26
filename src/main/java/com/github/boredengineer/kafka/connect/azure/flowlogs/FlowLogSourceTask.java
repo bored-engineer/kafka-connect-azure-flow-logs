@@ -57,8 +57,6 @@ public class FlowLogSourceTask extends SourceTask {
     static final String HEADER_BLOB = "azure.storage.blob";
     static final String HEADER_OFFSET = "azure.storage.blob.offset";
 
-    /** Length of the {@code ]}} block that closes a flow log blob. */
-    private static final int FOOTER_LENGTH = 2;
     /** Bounds how long poll() blocks, so that the task reacts promptly to being stopped or paused. */
     private static final long POLL_WAIT_MS = 1_000;
     private static final long COMMIT_INTERVAL_MS = 5_000;
@@ -78,6 +76,7 @@ public class FlowLogSourceTask extends SourceTask {
     private BlobStore store;
     private FlowLogReader reader;
     private ExecutorService readers;
+    private FlowLogMetrics metrics;
 
     private final BlobTracker tracker = new BlobTracker();
     /** Blobs with bytes left to read, in the order to read them, and the time from which to do so. */
@@ -124,12 +123,15 @@ public class FlowLogSourceTask extends SourceTask {
         this.containers = config.containers();
         this.consumer = consumer;
         this.store = store;
-        this.reader = new FlowLogReader(store, config.getInt(FlowLogSourceConfig.READ_MAX_BYTES));
+        this.reader = new FlowLogReader(store, config.getInt(FlowLogSourceConfig.READ_MAX_BYTES), config.failOnMalformed());
         this.readers = Executors.newFixedThreadPool(
                 config.getInt(FlowLogSourceConfig.READ_THREADS), daemon("flowlog-reader"));
         // Assigned rather than subscribed: a rebalance could move a blob while its records are in flight.
         String eventHub = config.getString(FlowLogSourceConfig.EVENTHUB_NAME);
         consumer.assign(config.taskPartitions().stream().map(p -> new TopicPartition(eventHub, p)).toList());
+        String connector = config.originalsStrings().getOrDefault("name", eventHub);
+        String partitions = config.originalsStrings().get(FlowLogSourceConfig.TASK_PARTITIONS).replace(',', '-');
+        metrics = new FlowLogMetrics(connector, partitions, tracker);
     }
 
     private static ThreadFactory daemon(String name) {
@@ -172,7 +174,18 @@ public class FlowLogSourceTask extends SourceTask {
 
         Map<BlobEvent, BlobRef> wanted = new LinkedHashMap<>();
         for (ConsumerRecord<byte[], byte[]> message : messages) {
-            for (BlobEvent event : BlobEvent.parse(message.partition(), message.offset(), message.value())) {
+            List<BlobEvent> events;
+            try {
+                events = BlobEvent.parse(message.partition(), message.offset(), message.timestamp(), message.value());
+            } catch (IOException e) {
+                metrics.malformedMessages.increment();
+                String description = "Invalid Event Hubs JSON at partition " + message.partition() + ", offset "
+                        + message.offset();
+                checkMalformed(description, e);
+                log.warn("Ignoring message: {}", description);
+                continue;
+            }
+            for (BlobEvent event : events) {
                 BlobRef blob = blobOf(event);
                 if (blob != null) wanted.put(event, blob);
             }
@@ -180,12 +193,9 @@ public class FlowLogSourceTask extends SourceTask {
         loadPositions(wanted.values(), now);
 
         wanted.forEach((event, blob) -> {
-            long position = tracker.position(blob).position();
-            long length = event.contentLength();
-            // If everything but the footer was already read, then a previous event covered this one too.
-            boolean covered = position > 0 && length >= position && length <= position + FOOTER_LENGTH;
-            if (!covered) unread.putIfAbsent(blob, now);
-            tracker.received(blob, event.position(), !covered, now);
+            // A replacement can keep the same length. Let the reader validate the committed blocks.
+            unread.putIfAbsent(blob, now);
+            tracker.received(blob, event.position(), event.timestamp(), now);
         });
         messages.forEach(message -> tracker.consumed(message.partition(), message.offset()));
     }
@@ -204,6 +214,7 @@ public class FlowLogSourceTask extends SourceTask {
             consumer.commitSync(request, COMMIT_TIMEOUT);
             committed = offsets;
         } catch (KafkaException e) {
+            metrics.eventHubCommitFailures.increment();
             log.warn("Failed to commit offsets to Event Hubs, will retry", e);
         }
     }
@@ -304,6 +315,8 @@ public class FlowLogSourceTask extends SourceTask {
                     current.flows = new OcsfFlows(record.buffer(), record.offset(), record.length(),
                             current.blob + "@" + offset);
                 } catch (IOException e) {
+                    metrics.malformedRecords.increment();
+                    checkMalformed("Invalid JSON in blob " + current.blob + " at byte " + offset, e);
                     log.error("Skipping the record at {} of blob {}: it is not valid JSON", offset, current.blob, e);
                 }
             }
@@ -314,13 +327,16 @@ public class FlowLogSourceTask extends SourceTask {
                 try {
                     event = current.flows.event(index);
                 } catch (IllegalArgumentException e) {
+                    checkMalformed("Malformed flow tuple " + index + " in blob " + current.blob + " at byte " + offset, e);
+                    metrics.skippedTuples.increment();
                     if (current.malformed++ == 0) {
                         log.error("Skipping flow tuple '{}' in the record at {} of blob {}: {}",
                                 current.flows.tuple(index), offset, current.blob, e.toString());
                     }
                     continue;
                 }
-                BlobPosition after = current.next == size ? record.after() : record.before().withFlows(current.next);
+                BlobPosition after = current.next == size
+                        ? record.after() : record.before().withFlows(current.next, record.after());
                 SourceRecord sourceRecord = toSourceRecord(
                         current.blob, record, after, event.schema(), event, event.getInt64("time"));
                 tracker.split(current.blob, 1);
@@ -341,12 +357,18 @@ public class FlowLogSourceTask extends SourceTask {
 
     /** Skips or reschedules a blob that could not be read. Returns an exception if the task must fail. */
     private ConnectException handleReadFailure(BlobRef blob, Throwable e) {
+        if (e instanceof FlowLogReader.ReadLimitException) {
+            return new ConnectException("Cannot read blob " + blob + ": " + e.getMessage(), e);
+        }
         if (e instanceof BlobStore.BlobNotFoundException) {
+            metrics.skippedBlobs.increment();
             log.warn("Skipping blob {}: it no longer exists", blob);
             tracker.read(blob, tracker.position(blob), 0, false);
             return null;
         }
         if (e instanceof FlowLogFormatException) {
+            if (config.failOnMalformed()) return new ConnectException("Malformed flow log blob " + blob, e);
+            metrics.skippedBlobs.increment();
             log.error("Skipping blob {}: it is not a valid flow log", blob, e);
             tracker.read(blob, tracker.position(blob), 0, false);
             return null;
@@ -355,6 +377,7 @@ public class FlowLogSourceTask extends SourceTask {
             return new ConnectException("Not allowed to read blob " + blob, e);
         }
         long retryMs = config.getLong(FlowLogSourceConfig.READ_RETRY_MS);
+        metrics.blobReadRetries.increment();
         log.warn("Failed to read blob {}, will retry in {} ms", blob, retryMs, e);
         unread.put(blob, System.currentTimeMillis() + retryMs);
         return null;
@@ -369,10 +392,16 @@ public class FlowLogSourceTask extends SourceTask {
                 }
             });
         } catch (IOException e) {
+            metrics.malformedRecords.increment();
+            checkMalformed("Invalid JSON in blob " + blob + " at byte " + record.before().position(), e);
             log.error("The record at {} of blob {} is not valid JSON. It is only written with StringConverter; other "
                     + "converters write an empty record", record.before().position(), blob, e);
         }
         return toSourceRecord(blob, record, record.after(), value.schema(), value, recordTime(record));
+    }
+
+    private void checkMalformed(String description, Throwable cause) {
+        if (config.failOnMalformed()) throw new ConnectException(description, cause);
     }
 
     private SourceRecord toSourceRecord(BlobRef blob, FlowLogReader.FlowLogRecord record, BlobPosition after,
@@ -396,8 +425,7 @@ public class FlowLogSourceTask extends SourceTask {
     }
 
     /**
-     * The blob name without its hourly part. It identifies the flow log and network interface, so all of
-     * an interface's records land in the same Kafka partition, in order.
+     * The blob name without its hourly part. It identifies the flow log and network interface across hours.
      */
     static String recordKey(BlobRef blob) {
         return HOUR_PATH.matcher(blob.blobName()).replaceFirst("");
@@ -431,11 +459,18 @@ public class FlowLogSourceTask extends SourceTask {
 
     @Override
     public void stop() {
-        if (readers != null) readers.shutdownNow();
-        if (consumer != null) {
-            commit(true);
-            consumer.close(COMMIT_TIMEOUT);
+        try {
+            if (readers != null) readers.shutdownNow();
+            if (consumer != null) {
+                commit(true);
+                consumer.close(COMMIT_TIMEOUT);
+            }
+        } finally {
+            try {
+                if (store != null) store.close();
+            } finally {
+                if (metrics != null) metrics.close();
+            }
         }
-        if (store != null) store.close();
     }
 }

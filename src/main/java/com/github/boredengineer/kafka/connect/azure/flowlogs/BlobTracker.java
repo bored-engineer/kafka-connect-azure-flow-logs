@@ -6,7 +6,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.TreeSet;
+import java.util.TreeMap;
 
 /**
  * Tracks how far each blob has been read, and up to where the event hub's partitions may be committed.
@@ -29,7 +29,7 @@ final class BlobTracker {
     }
 
     private final Map<BlobRef, State> blobs = new HashMap<>();
-    private final TreeSet<Position> unfinished = new TreeSet<>();
+    private final TreeMap<Position, Long> unfinished = new TreeMap<>();
     /** By partition, the offset after the last message that was consumed. */
     private final Map<Integer, Long> consumed = new HashMap<>();
 
@@ -49,14 +49,13 @@ final class BlobTracker {
         return blobs.get(blob).position;
     }
 
-    /** Registers an event for a tracked blob. {@code unread} is whether the blob needs to be read for it. */
-    synchronized void received(BlobRef blob, Position event, boolean unread, long now) {
+    /** Registers an event and marks the blob as needing a read. */
+    synchronized void received(BlobRef blob, Position event, long timestamp, long now) {
         State state = blobs.get(blob);
         state.events.add(event);
-        unfinished.add(event);
-        state.unread |= unread;
+        unfinished.put(event, timestamp < 0 ? now : Math.min(timestamp, now));
+        state.unread = true;
         state.lastUsed = now;
-        settle(state);
     }
 
     /** Notes that a message was consumed. To be called after its events were passed to {@link #received}. */
@@ -99,10 +98,15 @@ final class BlobTracker {
     synchronized Map<Integer, Long> committable() {
         Map<Integer, Long> offsets = new HashMap<>(consumed);
         offsets.replaceAll((partition, next) -> {
-            Position first = unfinished.ceiling(new Position(partition, 0, 0));
+            Position first = unfinished.ceilingKey(new Position(partition, 0, 0));
             return first != null && first.partition() == partition ? first.offset() : next;
         });
         return offsets;
+    }
+
+    synchronized long oldestUnfinishedAgeMs(long now) {
+        long oldest = unfinished.values().stream().mapToLong(Long::longValue).min().orElse(now);
+        return Math.max(0, now - oldest);
     }
 
     /** Drops idle blobs. If one is seen again its position is reloaded from the committed source offset. */

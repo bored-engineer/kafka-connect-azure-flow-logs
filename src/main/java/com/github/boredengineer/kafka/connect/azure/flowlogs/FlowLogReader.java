@@ -32,13 +32,26 @@ final class FlowLogReader {
      */
     record ReadResult(List<FlowLogRecord> records, BlobPosition next, boolean more) {}
 
+    static final class ReadLimitException extends RuntimeException {
+        ReadLimitException(long offset, int maxBytes) {
+            super("JSON at byte " + offset + " exceeds " + FlowLogSourceConfig.READ_MAX_BYTES + "=" + maxBytes
+                    + "; increase the limit to resume");
+        }
+    }
+
     private final BlobStore store;
     private final int maxBytes;
+    private final boolean failOnMalformed;
 
-    /** @param maxBytes how much to read at once; only exceeded if a single record is larger than this */
+    /** @param maxBytes maximum size of one range read and of one complete record */
     FlowLogReader(BlobStore store, int maxBytes) {
+        this(store, maxBytes, false);
+    }
+
+    FlowLogReader(BlobStore store, int maxBytes, boolean failOnMalformed) {
         this.store = store;
         this.maxBytes = maxBytes;
+        this.failOnMalformed = failOnMalformed;
     }
 
     ReadResult read(BlobRef blob, BlobPosition from) {
@@ -57,16 +70,15 @@ final class FlowLogReader {
 
     private ReadResult readOnce(BlobRef blob, BlobPosition from) {
         BlobStore.BlockList blockList = store.committedBlocks(blob);
-        List<BlockInfo> blocks = blockList.blocks();
+        long total = blockList.totalSize();
         BlobPosition start = from;
-        if (!start.isConsistentWith(blocks)) {
-            log.warn("Stored position {} for blob {} is inconsistent with its committed block list ({} blocks, "
-                    + "{} bytes); the blob appears to have been replaced, re-reading from the start",
-                    from, blob, blocks.size(), blockList.totalSize());
+        if (!start.isConsistentWith(blockList, total)) {
+            log.warn("Stored position {} for blob {} cannot be verified against its committed block list ({} blocks, "
+                    + "{} bytes); re-reading from the start",
+                    from, blob, blockList.blocks().size(), total);
             start = BlobPosition.START;
         }
 
-        long total = blockList.totalSize();
         if (total <= start.position()) {
             return new ReadResult(List.of(), start, false);
         }
@@ -75,24 +87,28 @@ final class FlowLogReader {
         long count = Math.min(available, maxBytes);
         byte[] bytes = store.read(blob, start.position(), count, blockList.etag());
         FlowLogParser.Result parsed = FlowLogParser.parse(bytes, start.position());
-        while (parsed.records().isEmpty() && !parsed.footer() && count < available) {
-            // Not even one complete record fits: read a larger range.
-            count = Math.min(available, count * 2);
-            bytes = store.read(blob, start.position(), count, blockList.etag());
-            parsed = FlowLogParser.parse(bytes, start.position());
+        boolean more = count < available && !parsed.footer();
+        if (more && parsed.position() == start.position()) {
+            throw new ReadLimitException(start.position(), maxBytes);
+        }
+        if (failOnMalformed && !more && !parsed.footer()) {
+            throw new FlowLogFormatException("committed blob ends before the records array closes");
         }
 
         List<FlowLogRecord> records = new ArrayList<>(parsed.records().size());
         for (FlowLogParser.Span span : parsed.records()) {
+            BlobPosition after = BlobPosition.at(span.end(), blockList, total);
+            BlobPosition before = span.start() == start.position()
+                    ? start : BlobPosition.at(span.start(), blockList, total);
             records.add(new FlowLogRecord(
                     bytes,
                     Math.toIntExact(span.start() - start.position()),
                     span.length(),
-                    BlobPosition.at(span.start(), blocks)
-                            .withFlows(span.start() == start.position() ? start.flows() : 0),
-                    BlobPosition.at(span.end(), blocks)));
+                    before,
+                    after));
         }
-        BlobPosition next = parsed.position() == start.position() ? start : BlobPosition.at(parsed.position(), blocks);
-        return new ReadResult(records, next, count < available && !parsed.footer());
+        BlobPosition next = parsed.position() == start.position() ? start
+                : BlobPosition.at(parsed.position(), blockList, total);
+        return new ReadResult(records, next, more);
     }
 }

@@ -35,9 +35,9 @@ after minute 3:  {"records":[ | {record 1} | ,{record 2} | ,{record 3} | ]}
 Everything before the closing `]}` stays the same, so the connector only has to fetch what was added:
 
 1. The commit (Put Block List) raises a `Microsoft.Storage.BlobCreated` event. Despite its name, it is raised on every commit, not only the first.
-2. Event Grid forwards the event to an event hub, with the blob's URL as the partition key. All events of a blob therefore land in one partition, in order.
+2. Event Grid forwards the event to an event hub, with the blob's URL as the partition key. All events for a blob land in one partition. Event Grid can deliver notifications out of order.
 3. The connector reads the event through the event hub's Kafka endpoint, and fetches the blob's list of committed blocks.
-4. It checks that the blocks it has already read are still there. If they aren't, the blob was replaced and is read again from the start.
+4. It checks the committed block IDs and sizes against the stored position, including the entire record when resuming partway through its OCSF flows. It reads from the start if that check fails or if a same-size blob has a new ETag.
 5. It downloads only the bytes after the last record it emitted, on the condition that the blob hasn't changed since step 3. If it has, it starts again from step 3.
 6. It emits each new record to Kafka, and stops before the closing `]}`, which is where the next block will go.
 7. The event is committed once all of those records are in Kafka.
@@ -50,7 +50,7 @@ Network Watcher sets the pace, with one commit per minute for each interface. In
 
 The event hub's partitions are divided among up to `tasks.max` tasks, so no two tasks read the same blob. The Connect workers need no inbound endpoint.
 
-The position in each blob is the Connect source offset, down to the flow with OCSF output, so the connector resumes there after a restart. Late, duplicate and merged events are harmless, because an event only means "this blob grew". Delivery is at-least-once, or exactly-once if the workers run with `exactly.once.source.support=enabled`.
+The position in each blob is the Connect source offset, down to the flow with OCSF output, so the connector resumes there after a restart. Late, duplicate and merged events trigger a check of the current blob. Delivery is at-least-once, or exactly-once if the workers run with `exactly.once.source.support=enabled`.
 
 ## Setup
 
@@ -78,7 +78,7 @@ The zip is then in `build/distributions`. Unzip it into a directory on the worke
 
 | Part | Content |
 | --- | --- |
-| Key | Blob name without its `y=/m=/d=/h=/m=` part, so each interface's records stay in order in one partition |
+| Key | Blob name without its `y=/m=/d=/h=/m=` part, so each interface's records use the same key across hours |
 | Value | The flow log record, structured as in Azure. It still holds many flow tuples; they are only split up with [OCSF output](#ocsf-output) |
 | Timestamp | The record's `time` field |
 | Headers | `azure.storage.account`, `azure.storage.container`, `azure.storage.blob`, `azure.storage.blob.offset` |
@@ -131,7 +131,7 @@ The key and headers are the same as for raw records, and the timestamp is the fl
 
 - **Duplicates.** `metadata.uid` identifies a flow event and stays the same if it is delivered again.
 - **Volume.** A raw record can hold thousands of flows, so expect many more, smaller records.
-- **Malformed flows** are logged and skipped.
+- **Malformed flows** are logged and skipped by default. Set `malformed.data.policy=fail` to stop at the first malformed tuple.
 - **Private link fields** come from version 5 flow logs. In our test on Azure, inbound IPv6 traffic without any private link also had values in them, such as `0.0.0.17` as `source_nat_ip`. They are passed on as Azure wrote them.
 - **Switching formats** on a running connector continues where it was. A raw record that was only partly written as OCSF is written again as a whole. Use a new `topic`, so that the formats don't mix.
 
@@ -141,28 +141,44 @@ The key and headers are the same as for raw records, and the timestamp is the fl
 | --- | --- | --- |
 | `topic` | required | Kafka topic to write to |
 | `output.format` | `raw` | `raw` for Azure's structure, or `ocsf` for [OCSF events](#ocsf-output) |
+| `malformed.data.policy` | `skip` | `skip` keeps the default handling described below. `fail` stops the task on malformed input |
 | `eventhub.namespace` | required | `<name>.servicebus.windows.net`, Standard tier or above |
 | `eventhub.name` | required | Event hub that receives the events |
 | `eventhub.connection.string` | | Instead of Entra ID. Needs Listen rights |
 | `eventhub.group.id` | connector name | Consumer group that progress is stored under |
 | `eventhub.auto.offset.reset` | `earliest` | Where to start without stored progress |
-| `eventhub.consumer.*` | | Extra settings for the Kafka consumer |
+| `eventhub.consumer.*` | | Extra settings for the Kafka consumer. `enable.auto.commit` must be false |
 | `storage.containers` | both flow log containers | Events for other containers are ignored |
 | `storage.allowed.hosts` | `.blob.core.windows.net`, `.blob.storage.azure.net` | Hosts that Azure credentials may be sent to. Change for sovereign clouds |
 | `storage.account.key`, `storage.sas.token` | | Instead of Entra ID |
 | `storage.timeout.ms` | `60000` | Per request |
 | `read.threads` | `8` | Blobs each task reads in parallel |
-| `read.max.bytes` | `8388608` | Largest single read; bigger backlogs take several |
+| `read.max.bytes` | `8388608` | Maximum size of a blob read and of an individual Azure JSON record. Larger backlogs take several reads |
 | `read.retry.ms` | `10000` | Delay before retrying a blob that could not be read |
 | `azure.tenant.id`, `azure.client.id`, `azure.client.secret` | | Service principal, or `azure.client.id` alone for a user-assigned managed identity. Otherwise `DefaultAzureCredential` |
 
 ## Behaviour to know about
 
 - **First start.** Events still retained in the event hub are read, and each of their blobs from its beginning. Blobs without a retained event are not.
-- **Errors.** Being denied access to the event hub or a blob fails the task. Other storage errors are retried. A blob that isn't a valid flow log is logged and skipped.
+- **Errors.** Being denied access to the event hub or a blob fails the task. Other storage errors are retried. If an Azure JSON record exceeds `read.max.bytes`, increase the limit and restart the task to resume.
+- **Malformed data.** By default, invalid Event Hubs JSON, malformed blobs, and malformed OCSF records or tuples are logged and skipped. In raw mode, a record with invalid JSON still produces its original text with `StringConverter` or an empty struct with a typed converter. With `malformed.data.policy=fail`, the task stops before committing the affected Event Hubs message in any of these cases.
 - **More partitions.** After adding partitions (Premium or Dedicated tier), restart the connector so that they are read.
-- **Hourly rollover.** The last minute of an hour is written to the old blob about 30 seconds into the next hour. Nothing marks a blob as finished, and the connector doesn't need it to.
+- **Hourly rollover.** The last minute of an hour is written to the old blob about 30 seconds into the next hour. Records are read in order within each blob. Records from different hours can arrive out of timestamp order.
 - **Offsets** accumulate at one small key per blob, so one per interface per hour, in the Connect offsets topic.
+
+## Monitoring
+
+Each task exposes JMX metrics on its Connect worker under `kafka.connect.azure.flowlogs:type=source-task-metrics,connector=<name>,partitions=<assigned IDs>`. Partition IDs are joined with hyphens. Counters reset when the task restarts.
+
+| Metric | Meaning |
+| --- | --- |
+| `oldest-unfinished-event-age-ms` | Age of the oldest accepted Event Hubs notification still pending. Uses the message timestamp when available and reports zero when all accepted events are finished |
+| `blob-read-retries-total` | Blob reads rescheduled after a storage error |
+| `skipped-blobs-total` | Blob reads skipped because the blob was missing or malformed |
+| `skipped-tuples-total` | Malformed flow tuples skipped in OCSF mode |
+| `malformed-event-messages-total` | Event Hubs messages that could not be parsed as JSON |
+| `malformed-records-total` | Azure JSON records that could not be parsed |
+| `eventhub-commit-failures-total` | Failed attempts to commit Event Hubs offsets |
 
 ## What has been tested
 
