@@ -23,11 +23,9 @@ az role assignment create --assignee "$principal" --scope "$hub_id" \
 az role assignment create --assignee "$principal" --scope "$storage_id" \
   --role "Storage Blob Data Reader" -o none
 
-# A storage account has at most one system topic: if it already has one, use that instead.
-az eventgrid system-topic create -g "$rg" -n "$storage" -l "$location" \
-  --topic-type Microsoft.Storage.StorageAccounts --source "$storage_id" -o none
+# Subscribing at the source lets Event Grid use the storage account's system topic.
 # The partition key keeps all events of a blob in one partition. The connector relies on it.
-az eventgrid system-topic event-subscription create -g "$rg" --system-topic-name "$storage" -n kafka-flowlogs \
+az eventgrid event-subscription create --source-resource-id "$storage_id" -n kafka-flowlogs \
   --endpoint-type eventhub --endpoint "$hub_id" \
   --delivery-attribute-mapping PartitionKey dynamic data.url \
   --event-delivery-schema cloudeventschemav1_0 \

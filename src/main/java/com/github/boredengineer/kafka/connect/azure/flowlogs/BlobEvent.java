@@ -1,5 +1,6 @@
 package com.github.boredengineer.kafka.connect.azure.flowlogs;
 
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -19,7 +20,7 @@ record BlobEvent(Position position, String type, String url, long timestamp) {
 
     static final String TYPE_BLOB_CREATED = "Microsoft.Storage.BlobCreated";
 
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER = new ObjectMapper().enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
 
     /** Where an event was read from. {@code index} is its place in the message, which may hold several. */
     record Position(int partition, long offset, int index) implements Comparable<Position> {

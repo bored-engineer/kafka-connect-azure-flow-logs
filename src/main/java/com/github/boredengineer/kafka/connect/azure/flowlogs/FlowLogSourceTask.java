@@ -24,8 +24,6 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.time.Duration;
-import java.time.OffsetDateTime;
-import java.time.format.DateTimeParseException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -37,11 +35,14 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletionService;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
 /**
@@ -57,8 +58,9 @@ public class FlowLogSourceTask extends SourceTask {
     static final String HEADER_BLOB = "azure.storage.blob";
     static final String HEADER_OFFSET = "azure.storage.blob.offset";
 
-    /** Bounds how long poll() blocks, so that the task reacts promptly to being stopped or paused. */
+    /** Bounds the wait for Event Hubs when there are no active blob reads. */
     private static final long POLL_WAIT_MS = 1_000;
+    private static final long READ_WAIT_MS = 250;
     private static final long COMMIT_INTERVAL_MS = 5_000;
     private static final Duration COMMIT_TIMEOUT = Duration.ofSeconds(4);
     /** Bounds memory use, as an OCSF event takes many times the space of its flow tuple. */
@@ -76,6 +78,7 @@ public class FlowLogSourceTask extends SourceTask {
     private BlobStore store;
     private FlowLogReader reader;
     private ExecutorService readers;
+    private CompletionService<FlowLogReader.ReadResult> completedReads;
     private FlowLogMetrics metrics;
     private int maxPendingBlobs;
     private boolean initialOffsetsReady;
@@ -83,6 +86,7 @@ public class FlowLogSourceTask extends SourceTask {
     private final BlobTracker tracker = new BlobTracker();
     /** Blobs with bytes left to read, in the order to read them, and the time from which to do so. */
     private final Map<BlobRef, Long> unread = new LinkedHashMap<>();
+    private final Map<Future<FlowLogReader.ReadResult>, BlobRef> activeReads = new HashMap<>();
     /** Which blob each undelivered record came from. By identity, as records may be equal. */
     private final Map<SourceRecord, BlobRef> inFlight = Collections.synchronizedMap(new IdentityHashMap<>());
     /** With OCSF, the flow log records that were read but not completely split up yet. */
@@ -131,6 +135,7 @@ public class FlowLogSourceTask extends SourceTask {
         this.initialOffsetsReady = !config.startsAtLatest();
         this.readers = Executors.newFixedThreadPool(
                 config.getInt(FlowLogSourceConfig.READ_THREADS), daemon("flowlog-reader"));
+        this.completedReads = new ExecutorCompletionService<>(readers);
         // Assigned rather than subscribed: a rebalance could move a blob while its records are in flight.
         String eventHub = config.getString(FlowLogSourceConfig.EVENTHUB_NAME);
         consumer.assign(config.taskPartitions().stream().map(p -> new TopicPartition(eventHub, p)).toList());
@@ -154,7 +159,7 @@ public class FlowLogSourceTask extends SourceTask {
         List<SourceRecord> records = List.of();
         if (splitting.isEmpty()) {
             long now = System.currentTimeMillis();
-            if (unread.values().stream().noneMatch(from -> from <= now)) {
+            if (activeReads.isEmpty() && unread.values().stream().noneMatch(from -> from <= now)) {
                 if (tracker.pendingBlobs() < maxPendingBlobs) {
                     accept(receive());
                 } else {
@@ -301,24 +306,25 @@ public class FlowLogSourceTask extends SourceTask {
     }
 
     private List<SourceRecord> readBlobs() throws InterruptedException {
-        // One blob per thread, which bounds how much is buffered.
-        Map<BlobRef, Future<FlowLogReader.ReadResult>> reads = new LinkedHashMap<>();
+        // An unfinished read stays active across polls. Never block on an individual storage request.
         long now = System.currentTimeMillis();
         List<BlobRef> ready = unread.entrySet().stream().filter(e -> e.getValue() <= now).map(Map.Entry::getKey)
-                .limit(config.getInt(FlowLogSourceConfig.READ_THREADS)).toList();
+                .limit(config.getInt(FlowLogSourceConfig.READ_THREADS) - activeReads.size()).toList();
         for (BlobRef blob : ready) {
             unread.remove(blob);
             BlobPosition from = tracker.position(blob);
-            reads.put(blob, readers.submit(() -> reader.read(blob, from)));
+            activeReads.put(completedReads.submit(() -> reader.read(blob, from)), blob);
         }
+        if (activeReads.isEmpty()) return List.of();
 
         List<SourceRecord> records = new ArrayList<>();
         ConnectException failure = null;
-        for (Map.Entry<BlobRef, Future<FlowLogReader.ReadResult>> entry : reads.entrySet()) {
-            BlobRef blob = entry.getKey();
+        for (Future<FlowLogReader.ReadResult> read = completedReads.poll(READ_WAIT_MS, TimeUnit.MILLISECONDS);
+             read != null; read = completedReads.poll()) {
+            BlobRef blob = activeReads.remove(read);
             FlowLogReader.ReadResult result;
             try {
-                result = entry.getValue().get();
+                result = read.get();
             } catch (ExecutionException e) {
                 ConnectException fatal = handleReadFailure(blob, e.getCause());
                 if (failure == null) failure = fatal;
@@ -351,11 +357,11 @@ public class FlowLogSourceTask extends SourceTask {
                 try {
                     current.recordDigest = BlobContentDigest.hash(record.buffer(), record.offset(), record.length());
                     current.flows = new OcsfFlows(record.buffer(), record.offset(), record.length(),
-                            current.blob + "@" + offset + "/" + current.recordDigest);
+                            current.blob + "@" + offset, config.failOnMalformed());
                 } catch (IOException e) {
                     metrics.malformedRecords.increment();
-                    checkMalformed("Invalid JSON in blob " + current.blob + " at byte " + offset, e);
-                    log.error("Skipping the record at {} of blob {}: it is not valid JSON", offset, current.blob, e);
+                    checkMalformed("Malformed Azure record in blob " + current.blob + " at byte " + offset, e);
+                    log.error("Skipping malformed record at byte {} of blob {}", offset, current.blob, e);
                 }
             }
             int size = current.flows == null ? 0 : current.flows.size();
@@ -436,7 +442,16 @@ public class FlowLogSourceTask extends SourceTask {
             log.error("The record at {} of blob {} is not valid JSON. It is only written with StringConverter; other "
                     + "converters write an empty record", record.before().position(), blob, e);
         }
-        return toSourceRecord(blob, record, record.after(), value.schema(), value, recordTime(record));
+        Long timestamp = null;
+        try {
+            timestamp = recordTime(record);
+        } catch (IllegalArgumentException e) {
+            metrics.malformedRecords.increment();
+            checkMalformed("Invalid timestamp in blob " + blob + " at byte " + record.before().position(), e);
+            log.warn("Publishing record at byte {} of blob {} without its invalid timestamp",
+                    record.before().position(), blob);
+        }
+        return toSourceRecord(blob, record, record.after(), value.schema(), value, timestamp);
     }
 
     private void checkMalformed(String description, Throwable cause) {
@@ -471,19 +486,20 @@ public class FlowLogSourceTask extends SourceTask {
     }
 
     /** The record's own top-level "time", or null if it has none. */
-    static Long recordTime(FlowLogReader.FlowLogRecord record) {
+    private static Long recordTime(FlowLogReader.FlowLogRecord record) {
         try (JsonParser parser = JSON.createParser(record.buffer(), record.offset(), record.length())) {
             if (parser.nextToken() != JsonToken.START_OBJECT) return null;
             while (parser.nextToken() == JsonToken.FIELD_NAME) {
                 boolean isTime = "time".equals(parser.currentName());
                 JsonToken value = parser.nextToken();
                 if (isTime) {
-                    return value == JsonToken.VALUE_STRING
-                            ? OffsetDateTime.parse(parser.getText()).toInstant().toEpochMilli() : null;
+                    if (value == JsonToken.VALUE_NULL) return null;
+                    if (value != JsonToken.VALUE_STRING) throw new IllegalArgumentException("Expected a timestamp string");
+                    return FlowLogTimestamp.recordTime(parser.getText());
                 }
                 parser.skipChildren();
             }
-        } catch (IOException | DateTimeParseException e) {
+        } catch (IOException e) {
             log.debug("Could not determine the time of a flow log record", e);
         }
         return null;
@@ -501,8 +517,9 @@ public class FlowLogSourceTask extends SourceTask {
         try {
             if (readers != null) readers.shutdownNow();
             if (consumer != null) {
+                long closeDeadline = System.nanoTime() + COMMIT_TIMEOUT.toNanos();
                 commit(true);
-                consumer.close(COMMIT_TIMEOUT);
+                consumer.close(Duration.ofNanos(Math.max(0, closeDeadline - System.nanoTime())));
             }
         } finally {
             try {

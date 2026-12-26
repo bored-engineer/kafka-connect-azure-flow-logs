@@ -12,6 +12,7 @@ permissions:
 
 concurrency:
   group: dependabot-merge
+  queue: max
 
 jobs:
   merge:

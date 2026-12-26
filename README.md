@@ -129,7 +129,7 @@ The key and headers are the same as for raw records, and the timestamp is the fl
 | Record's `time` | `metadata.logged_time` |
 | Encryption, ACL, resource IDs, private link | `unmapped` |
 
-- **Duplicates.** `metadata.uid` stays the same when an unchanged record is delivered again. It includes the record's content so a replacement at the same byte position can receive new IDs.
+- **Duplicates.** `metadata.uid` identifies an individual tuple in its blob, record, and rule context. Unchanged tuples keep their IDs when another tuple in the same record changes. Identical tuples within the same context have separate IDs.
 - **Volume.** A raw record can hold thousands of flows, so expect many more, smaller records.
 - **Malformed flows** are logged and skipped by default. Set `malformed.data.policy=fail` to stop at the first malformed tuple.
 - **Private link fields** come from version 5 flow logs. In our test on Azure, inbound IPv6 traffic without any private link also had values in them, such as `0.0.0.17` as `source_nat_ip`. They are passed on as Azure wrote them.
@@ -162,7 +162,7 @@ The key and headers are the same as for raw records, and the timestamp is the fl
 
 - **First start.** With `earliest`, retained events are read and each of their blobs is read from its beginning. With `latest`, the connector saves each new partition's end offset before processing new messages. An expired `latest` checkpoint fails the task so it can be reset explicitly.
 - **Errors.** Being denied access to the event hub or a blob fails the task. Other storage errors are retried. If an Azure JSON record exceeds `read.max.bytes`, increase the limit and restart the task to resume.
-- **Malformed data.** By default, invalid Event Hubs JSON, malformed blobs, and malformed OCSF records or tuples are logged and skipped. In raw mode, a record with invalid JSON still produces its original text with `StringConverter` or an empty struct with a typed converter. With `malformed.data.policy=fail`, the task validates each changed blob as a complete JSON document and stops before committing the affected Event Hubs message when it detects malformed input.
+- **Malformed data.** By default, invalid Event Hubs JSON, malformed blobs, and malformed OCSF records or tuples are logged and skipped. In raw mode, invalid JSON still produces its original text with `StringConverter` or an empty struct with a typed converter. Raw records with an invalid timestamp are published without a source timestamp. With `malformed.data.policy=fail`, the task validates each changed blob as a complete JSON document and stops before committing the affected Event Hubs message when it detects malformed input.
 - **More partitions.** After adding partitions (Premium or Dedicated tier), restart the connector so that they are read.
 - **Hourly rollover.** The last minute of an hour is written to the old blob about 30 seconds into the next hour. Records are read in order within each blob. Records from different hours can arrive out of timestamp order.
 - **Offsets** accumulate at one small key per blob, so one per interface per hour, in the Connect offsets topic.
@@ -178,7 +178,7 @@ Each task exposes JMX metrics on its Connect worker under `kafka.connect.azure.f
 | `skipped-blobs-total` | Blob reads skipped because the blob was missing or malformed |
 | `skipped-tuples-total` | Malformed flow tuples skipped in OCSF mode |
 | `malformed-event-messages-total` | Event Hubs messages that could not be parsed as JSON |
-| `malformed-records-total` | Azure JSON records that could not be parsed |
+| `malformed-records-total` | Azure records with invalid JSON, structure, or timestamps |
 | `eventhub-commit-failures-total` | Failed attempts to commit Event Hubs offsets |
 
 ## What has been tested

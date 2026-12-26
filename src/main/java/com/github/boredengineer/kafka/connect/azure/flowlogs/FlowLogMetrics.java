@@ -37,7 +37,7 @@ final class FlowLogMetrics implements AutoCloseable {
         counter("skipped-blobs-total", "Blob reads skipped because the blob was missing or malformed", skippedBlobs::sum);
         counter("skipped-tuples-total", "Malformed flow tuples skipped in OCSF mode", skippedTuples::sum);
         counter("malformed-event-messages-total", "Event Hubs messages with invalid JSON", malformedMessages::sum);
-        counter("malformed-records-total", "Azure JSON records that could not be parsed", malformedRecords::sum);
+        counter("malformed-records-total", "Azure records with invalid JSON, structure or timestamps", malformedRecords::sum);
         counter("eventhub-commit-failures-total", "Failed attempts to commit Event Hubs offsets",
                 eventHubCommitFailures::sum);
     }

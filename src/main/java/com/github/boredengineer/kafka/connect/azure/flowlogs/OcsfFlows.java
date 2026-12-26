@@ -6,9 +6,9 @@ import org.apache.kafka.connect.data.Struct;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.time.OffsetDateTime;
-import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -26,6 +26,7 @@ final class OcsfFlows {
 
     /** A flow tuple and what the levels of the document above it say about it. */
     private record Flow(String aclId, String rule, String mac, String tuple) {}
+    private record Occurrence(Flow flow, int number) {}
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final Pattern SUBSCRIPTION = Pattern.compile("(?i)^/subscriptions/([^/]+)");
@@ -37,7 +38,7 @@ final class OcsfFlows {
     private static final Map<Integer, String> PROTOCOLS =
             Map.of(1, "icmp", 6, "tcp", 17, "udp", 47, "gre", 50, "esp", 51, "ah", 58, "ipv6-icmp", 132, "sctp");
 
-    private final String uidPrefix;
+    private final String uidContext;
     private final boolean vnet;
     private final String category;
     private final String version;
@@ -48,36 +49,42 @@ final class OcsfFlows {
     private final List<String> interfaceIps;
     private final Struct cloud;
     private final Struct product;
-    private final List<Flow> flows = new ArrayList<>();
+    private final List<Occurrence> flows = new ArrayList<>();
 
-    /** @param uidPrefix identifies the record, so that a flow gets the same uid whenever it is read */
     OcsfFlows(byte[] buffer, int offset, int length, String uidPrefix) throws IOException {
+        this(buffer, offset, length, uidPrefix, false);
+    }
+
+    /** @param uidPrefix identifies the blob and record position */
+    OcsfFlows(byte[] buffer, int offset, int length, String uidPrefix, boolean failOnMalformed) throws IOException {
         JsonNode record = MAPPER.readTree(buffer, offset, length);
-        this.uidPrefix = uidPrefix;
         this.vnet = record.has("flowRecords");
         this.category = text(record, "category");
-        this.loggedTime = time(text(record, "time"));
+        this.loggedTime = loggedTime(text(record, "time"), failOnMalformed);
         this.flowLogResourceId = text(record, "flowLogResourceID");
         this.flowLogGuid = text(record, "flowLogGUID");
         this.interfaceIps = texts(record.path("networkInterfaceIP"));
+        Map<Flow, Integer> occurrences = new HashMap<>();
         if (vnet) {
             this.version = text(record, "flowLogVersion");
             this.targetResourceId = text(record, "targetResourceID");
-            for (JsonNode acl : record.path("flowRecords").path("flows")) {
-                for (JsonNode group : acl.path("flowGroups")) {
-                    add(text(acl, "aclID"), text(group, "rule"), text(record, "macAddress"), group);
+            for (JsonNode acl : array(record.path("flowRecords"), "flows")) {
+                for (JsonNode group : array(acl, "flowGroups")) {
+                    add(occurrences, text(acl, "aclID"), text(group, "rule"), text(record, "macAddress"), group);
                 }
             }
         } else {
             JsonNode properties = record.path("properties");
             this.version = text(properties, "Version");
             this.targetResourceId = text(record, "resourceId");
-            for (JsonNode rule : properties.path("flows")) {
-                for (JsonNode group : rule.path("flows")) {
-                    add(text(record, "systemId"), text(rule, "rule"), text(group, "mac"), group);
+            for (JsonNode rule : array(properties, "flows")) {
+                for (JsonNode group : array(rule, "flows")) {
+                    add(occurrences, text(record, "systemId"), text(rule, "rule"), text(group, "mac"), group);
                 }
             }
         }
+        uidContext = MAPPER.writeValueAsString(Arrays.asList(uidPrefix, vnet, category, loggedTime, flowLogResourceId,
+                flowLogGuid, interfaceIps, version, targetResourceId));
 
         this.cloud = new Struct(OcsfSchema.CLOUD).put("provider", "Azure");
         Matcher subscription = SUBSCRIPTION.matcher(targetResourceId == null ? "" : targetResourceId);
@@ -92,10 +99,18 @@ final class OcsfFlows {
                 .put("feature", new Struct(OcsfSchema.FEATURE).put("name", vnet ? "VNet flow logs" : "NSG flow logs"));
     }
 
-    private void add(String aclId, String rule, String mac, JsonNode group) {
-        for (JsonNode tuple : group.path("flowTuples")) {
-            flows.add(new Flow(aclId, rule, mac, tuple.asText()));
+    private void add(Map<Flow, Integer> occurrences, String aclId, String rule, String mac, JsonNode group)
+            throws IOException {
+        for (JsonNode tuple : array(group, "flowTuples")) {
+            Flow flow = new Flow(aclId, rule, mac, tuple.asText());
+            flows.add(new Occurrence(flow, occurrences.merge(flow, 1, Integer::sum)));
         }
+    }
+
+    private static JsonNode array(JsonNode parent, String name) throws IOException {
+        JsonNode node = parent.path(name);
+        if (!node.isArray()) throw new IOException("Expected an array for " + name);
+        return node;
     }
 
     int size() {
@@ -103,7 +118,7 @@ final class OcsfFlows {
     }
 
     String tuple(int index) {
-        return flows.get(index).tuple();
+        return flows.get(index).flow().tuple();
     }
 
     /**
@@ -112,14 +127,13 @@ final class OcsfFlows {
      * @throws IllegalArgumentException if the tuple is malformed
      */
     Struct event(int index) {
-        Flow flow = flows.get(index);
+        Occurrence occurrence = flows.get(index);
+        Flow flow = occurrence.flow();
         String[] f = flow.tuple().split(",", -1);
         // VNet: time,src,dst,srcPort,dstPort,protocol,direction,state,encryption,<4 counters>[,<3 private link>]
         // NSG:  time,src,dst,srcPort,dstPort,protocol,direction,decision[,state,<4 counters>]
         if (f.length < 8 || f[1].isEmpty() || f[2].isEmpty()) throw new IllegalArgumentException("missing fields");
-        // VNet flow logs have milliseconds and NSG flow logs have seconds, which would be far apart in time.
-        long time = Long.parseLong(f[0]);
-        if (time < 100_000_000_000L) time *= 1000;
+        long time = FlowLogTimestamp.tupleTime(f[0]);
 
         String state = vnet ? f[7] : field(f, 8);
         Boolean allowed = switch (f[7]) { // null if unknown
@@ -186,8 +200,7 @@ final class OcsfFlows {
                         .put("version", OcsfSchema.VERSION)
                         .put("profiles", List.of("cloud", "security_control"))
                         .put("product", product)
-                        .put("uid", UUID.nameUUIDFromBytes(
-                                (uidPrefix + "/" + index).getBytes(StandardCharsets.UTF_8)).toString())
+                        .put("uid", uid(occurrence))
                         .put("log_name", category)
                         .put("log_version", version)
                         .put("original_time", f[0])
@@ -203,6 +216,17 @@ final class OcsfFlows {
                         .put("private_link_id", vnet ? field(f, 13) : null)
                         .put("source_nat_ip", vnet ? field(f, 14) : null)
                         .put("source_nat_port", vnet ? natPort(field(f, 15)) : null));
+    }
+
+    private String uid(Occurrence occurrence) {
+        Flow flow = occurrence.flow();
+        String identity = uidContext + uidPart(flow.aclId()) + uidPart(flow.rule()) + uidPart(flow.mac())
+                + uidPart(flow.tuple()) + occurrence.number();
+        return UUID.nameUUIDFromBytes(identity.getBytes(StandardCharsets.UTF_8)).toString();
+    }
+
+    private static String uidPart(String value) {
+        return value == null ? "-1:" : value.length() + ":" + value;
     }
 
     private static Struct endpoint(String ip, String port) {
@@ -278,10 +302,12 @@ final class OcsfFlows {
         return texts;
     }
 
-    private static Long time(String text) {
+    private static Long loggedTime(String text, boolean failOnMalformed) throws IOException {
+        if (text == null) return null;
         try {
-            return text == null ? null : OffsetDateTime.parse(text).toInstant().toEpochMilli();
-        } catch (DateTimeParseException e) {
+            return FlowLogTimestamp.recordTime(text);
+        } catch (IllegalArgumentException e) {
+            if (failOnMalformed) throw new IOException("Invalid Azure record timestamp", e);
             return null;
         }
     }

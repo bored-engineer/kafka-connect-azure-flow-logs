@@ -32,11 +32,15 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class FlowLogSourceTaskTest {
@@ -364,6 +368,14 @@ class FlowLogSourceTaskTest {
     }
 
     @Test
+    void rejectsTrailingContentInStrictEventMessages() throws Exception {
+        restart("malformed.data.policy", "fail");
+        message("[] trailing");
+        assertThrows(ConnectException.class, this::poll);
+        assertEquals(0, finished());
+    }
+
+    @Test
     void latestCommitsTheInitialOffsetBeforeProcessingAndResumesFromIt() throws Exception {
         restart("eventhub.auto.offset.reset", "latest", "malformed.data.policy", "fail");
         eventHub.updateEndOffsets(Map.of(PARTITION, 0L));
@@ -424,6 +436,34 @@ class FlowLogSourceTaskTest {
     }
 
     @Test
+    void returnsFromPollWhileStorageIsBlockedAndKeepsTheReadPending() throws Exception {
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        store.beforeRead = () -> {
+            entered.countDown();
+            try {
+                release.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        };
+        event(URL, store.commitRecords(BLOB, List.of(record(1))));
+        try {
+            assertEquals(List.of(), assertTimeoutPreemptively(Duration.ofSeconds(2), this::poll));
+            assertTrue(entered.await(1, TimeUnit.SECONDS));
+            assertEquals(0, finished());
+        } finally {
+            release.countDown();
+        }
+        List<SourceRecord> records = poll();
+        if (records.isEmpty()) records = poll();
+        assertEquals(List.of(record(1)), values(records));
+        deliver(records);
+        assertEquals(1, finished());
+        assertEquals(1, store.reads);
+    }
+
+    @Test
     void failsWithoutCommittingAnInvalidRawRecord() throws Exception {
         restart("malformed.data.policy", "fail");
         event(URL, store.commitRecords(BLOB, List.of("{\"time\":oops}")));
@@ -440,6 +480,41 @@ class FlowLogSourceTaskTest {
         assertThrows(ConnectException.class, this::poll);
         assertEquals(0, finished());
         assertEquals(0, metric("skipped-tuples-total"));
+    }
+
+    @Test
+    void failsWithoutCommittingNonArrayOcsfTuples() throws Exception {
+        restart("output.format", "ocsf", "malformed.data.policy", "fail");
+        String record = ocsfRecord(1, 1).replace("\"flowTuples\":[", "\"flowTuples\":")
+                .replace("0,0,0,0\"]", "0,0,0,0\"");
+        event(URL, store.commitRecords(BLOB, List.of(record)));
+        assertThrows(ConnectException.class, this::poll);
+        assertEquals(0, finished());
+        assertEquals(1, metric("malformed-records-total"));
+    }
+
+    @Test
+    void skipsNegativeOcsfTupleTimestamp() throws Exception {
+        restart("output.format", "ocsf");
+        String bad = ocsfRecord(1, 1).replace("1663146003001", "-2");
+        event(URL, store.commitRecords(BLOB, List.of(bad, ocsfRecord(2, 1))));
+        assertEquals(range(2, 3), flows(poll()));
+        assertEquals(1, metric("skipped-tuples-total"));
+    }
+
+    @Test
+    void rawTimestampOverflowUsesTheMalformedDataPolicy() throws Exception {
+        String invalid = record(1).replace("2026-12-24T21:01:00.5Z", "+999999999-12-31T23:59:59Z");
+        event(URL, store.commitRecords(BLOB, List.of(invalid, record(2))));
+        List<SourceRecord> records = poll();
+        assertEquals(List.of(invalid, record(2)), values(records));
+        assertNull(records.get(0).timestamp());
+        assertEquals(1, metric("malformed-records-total"));
+
+        restart("malformed.data.policy", "fail");
+        event(URL, store.commitRecords(BLOB, List.of(invalid, record(2))));
+        assertThrows(ConnectException.class, this::poll);
+        assertEquals(0, finished());
     }
 
     private static String ocsfRecord(int first, int count) {
@@ -535,6 +610,21 @@ class FlowLogSourceTaskTest {
         List<SourceRecord> replacement = poll();
         assertEquals(range(1, 2), flows(replacement));
         assertFalse(uids(first).equals(uids(replacement)));
+    }
+
+    @Test
+    void unchangedOcsfSiblingKeepsItsIdAfterAReplacement() throws Exception {
+        restart("output.format", "ocsf");
+        String original = ocsfRecord(10, 2);
+        event(URL, store.commitRecords(BLOB, List.of(original)));
+        List<SourceRecord> first = poll();
+        deliver(first);
+        String replacement = original.replace("1663146003010", "1663146003012");
+        event(URL, store.commitRecords(BLOB, List.of(replacement)));
+        List<SourceRecord> second = poll();
+        assertEquals(List.of(12, 11), flows(second));
+        assertFalse(uids(first).get(0).equals(uids(second).get(0)));
+        assertEquals(uids(first).get(1), uids(second).get(1));
     }
 
     @Test
