@@ -5,4 +5,8 @@ public class FlowLogFormatException extends RuntimeException {
     public FlowLogFormatException(String message) {
         super(message);
     }
+
+    public FlowLogFormatException(String message, Throwable cause) {
+        super(message, cause);
+    }
 }

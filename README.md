@@ -32,19 +32,19 @@ after minute 2:  {"records":[ | {record 1} | ,{record 2} | ]}
 after minute 3:  {"records":[ | {record 1} | ,{record 2} | ,{record 3} | ]}
 ```
 
-Everything before the closing `]}` stays the same, so the connector only has to fetch what was added:
+The connector uses byte offsets to emit records added before the closing `]}`:
 
 1. The commit (Put Block List) raises a `Microsoft.Storage.BlobCreated` event. Despite its name, it is raised on every commit, not only the first.
 2. Event Grid forwards the event to an event hub, with the blob's URL as the partition key. All events for a blob land in one partition. Event Grid can deliver notifications out of order.
 3. The connector reads the event through the event hub's Kafka endpoint, and fetches the blob's list of committed blocks.
-4. It checks the committed block IDs and sizes against the stored position, including the entire record when resuming partway through its OCSF flows. It reads from the start if that check fails or if a same-size blob has a new ETag.
-5. It downloads only the bytes after the last record it emitted, on the condition that the blob hasn't changed since step 3. If it has, it starts again from step 3.
+4. When the ETag changes, it verifies the bytes before the stored position against a fingerprint. Azure permits different bytes under the same block ID. A changed prefix restarts the read from the beginning. A partial OCSF offset also verifies the record before skipping previously emitted tuples.
+5. It reads the bytes at and after the stored position. Each range read is conditional on the ETag from step 3. If the blob changes during the read, it starts again from step 3.
 6. It emits each new record to Kafka, and stops before the closing `]}`, which is where the next block will go.
 7. The event is committed once all of those records are in Kafka.
 
 ### How close to real time
 
-Network Watcher sets the pace, with one commit per minute for each interface. In a test on Azure, each record was committed about 50 seconds after its `time`. The connector waits for events rather than polling storage, so it adds only the time for the event to arrive and the new bytes to be read, normally seconds.
+Network Watcher sets the pace, with one commit per minute for each interface. In a test on Azure, each record was committed about 50 seconds after its `time`. The connector waits for events, then verifies and reads the current blob.
 
 ### Scaling and delivery
 
@@ -129,7 +129,7 @@ The key and headers are the same as for raw records, and the timestamp is the fl
 | Record's `time` | `metadata.logged_time` |
 | Encryption, ACL, resource IDs, private link | `unmapped` |
 
-- **Duplicates.** `metadata.uid` identifies a flow event and stays the same if it is delivered again.
+- **Duplicates.** `metadata.uid` stays the same when an unchanged record is delivered again. It includes the record's content so a replacement at the same byte position can receive new IDs.
 - **Volume.** A raw record can hold thousands of flows, so expect many more, smaller records.
 - **Malformed flows** are logged and skipped by default. Set `malformed.data.policy=fail` to stop at the first malformed tuple.
 - **Private link fields** come from version 5 flow logs. In our test on Azure, inbound IPv6 traffic without any private link also had values in them, such as `0.0.0.17` as `source_nat_ip`. They are passed on as Azure wrote them.
@@ -154,14 +154,15 @@ The key and headers are the same as for raw records, and the timestamp is the fl
 | `storage.timeout.ms` | `60000` | Per request |
 | `read.threads` | `8` | Blobs each task reads in parallel |
 | `read.max.bytes` | `8388608` | Maximum size of a blob read and of an individual Azure JSON record. Larger backlogs take several reads |
+| `read.max.pending.blobs` | `1024` | Pauses Event Hubs fetches when this many blobs are unfinished per task. A fetched batch can add blobs beyond the threshold |
 | `read.retry.ms` | `10000` | Delay before retrying a blob that could not be read |
 | `azure.tenant.id`, `azure.client.id`, `azure.client.secret` | | Service principal, or `azure.client.id` alone for a user-assigned managed identity. Otherwise `DefaultAzureCredential` |
 
 ## Behaviour to know about
 
-- **First start.** Events still retained in the event hub are read, and each of their blobs from its beginning. Blobs without a retained event are not.
+- **First start.** With `earliest`, retained events are read and each of their blobs is read from its beginning. With `latest`, the connector saves each new partition's end offset before processing new messages. An expired `latest` checkpoint fails the task so it can be reset explicitly.
 - **Errors.** Being denied access to the event hub or a blob fails the task. Other storage errors are retried. If an Azure JSON record exceeds `read.max.bytes`, increase the limit and restart the task to resume.
-- **Malformed data.** By default, invalid Event Hubs JSON, malformed blobs, and malformed OCSF records or tuples are logged and skipped. In raw mode, a record with invalid JSON still produces its original text with `StringConverter` or an empty struct with a typed converter. With `malformed.data.policy=fail`, the task stops before committing the affected Event Hubs message in any of these cases.
+- **Malformed data.** By default, invalid Event Hubs JSON, malformed blobs, and malformed OCSF records or tuples are logged and skipped. In raw mode, a record with invalid JSON still produces its original text with `StringConverter` or an empty struct with a typed converter. With `malformed.data.policy=fail`, the task validates each changed blob as a complete JSON document and stops before committing the affected Event Hubs message when it detects malformed input.
 - **More partitions.** After adding partitions (Premium or Dedicated tier), restart the connector so that they are read.
 - **Hourly rollover.** The last minute of an hour is written to the old blob about 30 seconds into the next hour. Records are read in order within each blob. Records from different hours can arrive out of timestamp order.
 - **Offsets** accumulate at one small key per blob, so one per interface per hour, in the Connect offsets topic.

@@ -77,6 +77,8 @@ public class FlowLogSourceTask extends SourceTask {
     private FlowLogReader reader;
     private ExecutorService readers;
     private FlowLogMetrics metrics;
+    private int maxPendingBlobs;
+    private boolean initialOffsetsReady;
 
     private final BlobTracker tracker = new BlobTracker();
     /** Blobs with bytes left to read, in the order to read them, and the time from which to do so. */
@@ -93,6 +95,7 @@ public class FlowLogSourceTask extends SourceTask {
         final BlobRef blob;
         final FlowLogReader.FlowLogRecord record;
         OcsfFlows flows; // parsed only once it is this record's turn
+        String recordDigest;
         int next;
         int malformed;
 
@@ -124,6 +127,8 @@ public class FlowLogSourceTask extends SourceTask {
         this.consumer = consumer;
         this.store = store;
         this.reader = new FlowLogReader(store, config.getInt(FlowLogSourceConfig.READ_MAX_BYTES), config.failOnMalformed());
+        this.maxPendingBlobs = config.getInt(FlowLogSourceConfig.READ_MAX_PENDING_BLOBS);
+        this.initialOffsetsReady = !config.startsAtLatest();
         this.readers = Executors.newFixedThreadPool(
                 config.getInt(FlowLogSourceConfig.READ_THREADS), daemon("flowlog-reader"));
         // Assigned rather than subscribed: a rebalance could move a blob while its records are in flight.
@@ -144,17 +149,49 @@ public class FlowLogSourceTask extends SourceTask {
 
     @Override
     public List<SourceRecord> poll() throws InterruptedException {
+        if (!initialOffsetsReady) initializeLatestOffsets();
         commit(false);
         List<SourceRecord> records = List.of();
         if (splitting.isEmpty()) {
             long now = System.currentTimeMillis();
             if (unread.values().stream().noneMatch(from -> from <= now)) {
-                accept(receive());
+                if (tracker.pendingBlobs() < maxPendingBlobs) {
+                    accept(receive());
+                } else {
+                    long nextRead = unread.values().stream().mapToLong(Long::longValue).min().orElse(now + POLL_WAIT_MS);
+                    Thread.sleep(Math.min(POLL_WAIT_MS, nextRead - now));
+                }
             }
             records = readBlobs();
         }
         if (!splitting.isEmpty()) records = split();
         return records.isEmpty() ? null : records;
+    }
+
+    private void initializeLatestOffsets() {
+        try {
+            Set<TopicPartition> assigned = consumer.assignment();
+            Map<TopicPartition, OffsetAndMetadata> existing = consumer.committed(assigned, COMMIT_TIMEOUT);
+            Set<TopicPartition> fresh = new HashSet<>(assigned);
+            fresh.removeIf(partition -> existing.get(partition) != null);
+            if (!fresh.isEmpty()) {
+                Map<TopicPartition, OffsetAndMetadata> starting = new HashMap<>();
+                consumer.endOffsets(fresh, COMMIT_TIMEOUT).forEach((partition, offset) ->
+                        starting.put(partition, new OffsetAndMetadata(offset)));
+                try {
+                    consumer.commitSync(starting, COMMIT_TIMEOUT);
+                } catch (KafkaException e) {
+                    metrics.eventHubCommitFailures.increment();
+                    throw e;
+                }
+                starting.forEach((partition, offset) -> consumer.seek(partition, offset.offset()));
+            }
+            initialOffsetsReady = true;
+        } catch (org.apache.kafka.common.errors.RetriableException e) {
+            throw new RetriableException("Could not initialize Event Hubs offsets", e);
+        } catch (KafkaException e) {
+            throw new ConnectException("Could not initialize Event Hubs offsets", e);
+        }
     }
 
     private ConsumerRecords<byte[], byte[]> receive() {
@@ -312,8 +349,9 @@ public class FlowLogSourceTask extends SourceTask {
             long offset = record.before().position();
             if (current.flows == null) {
                 try {
+                    current.recordDigest = BlobContentDigest.hash(record.buffer(), record.offset(), record.length());
                     current.flows = new OcsfFlows(record.buffer(), record.offset(), record.length(),
-                            current.blob + "@" + offset);
+                            current.blob + "@" + offset + "/" + current.recordDigest);
                 } catch (IOException e) {
                     metrics.malformedRecords.increment();
                     checkMalformed("Invalid JSON in blob " + current.blob + " at byte " + offset, e);
@@ -336,7 +374,7 @@ public class FlowLogSourceTask extends SourceTask {
                     continue;
                 }
                 BlobPosition after = current.next == size
-                        ? record.after() : record.before().withFlows(current.next, record.after());
+                        ? record.after() : record.before().withFlows(current.next, current.recordDigest);
                 SourceRecord sourceRecord = toSourceRecord(
                         current.blob, record, after, event.schema(), event, event.getInt64("time"));
                 tracker.split(current.blob, 1);
@@ -367,6 +405,7 @@ public class FlowLogSourceTask extends SourceTask {
             return null;
         }
         if (e instanceof FlowLogFormatException) {
+            if (e instanceof FlowLogReader.MalformedRecordException) metrics.malformedRecords.increment();
             if (config.failOnMalformed()) return new ConnectException("Malformed flow log blob " + blob, e);
             metrics.skippedBlobs.increment();
             log.error("Skipping blob {}: it is not a valid flow log", blob, e);

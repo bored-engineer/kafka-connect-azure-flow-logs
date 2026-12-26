@@ -85,6 +85,15 @@ class FlowLogReaderTest {
     }
 
     @Test
+    void strictValidationAcceptsAFooterSplitAcrossRanges() {
+        String record = "{\"data\":\"" + "x".repeat(40) + "\"}";
+        store.commitRecords(BLOB, List.of(record));
+        FlowLogReader.ReadResult result = new FlowLogReader(store, 64, true).read(BLOB, BlobPosition.START);
+        assertEquals(List.of(record), text(result));
+        assertFalse(result.more());
+    }
+
+    @Test
     void stopsAtTheReadLimitForAnOversizedRecord() {
         store.commitRecords(BLOB, List.of(A, "{\"data\":\"" + "x".repeat(300) + "\"}"));
         FlowLogReader small = new FlowLogReader(store, 64);

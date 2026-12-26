@@ -140,6 +140,22 @@ class EndToEndTest {
     }
 
     @Test
+    void checkpointsLatestPartitionsBeforeReadingNewEvents() throws Exception {
+        startConnector("enabled", Map.of("eventhub.auto.offset.reset", "latest"));
+        eventually("initial Event Hubs offsets stored", () -> {
+            try (Admin admin = connect.kafka().createAdminClient()) {
+                Map<TopicPartition, OffsetAndMetadata> offsets =
+                        admin.listConsumerGroupOffsets("flowlog").partitionsToOffsetAndMetadata().get();
+                return offsets.size() == PARTITIONS && offsets.values().stream().allMatch(offset -> offset.offset() == 0);
+            } catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
+        });
+        write(BLOB, records(1));
+        assertEquals(records(1), consume(connect, 1));
+    }
+
+    @Test
     void writesRawRecordsWithoutASchemaAsJson() throws Exception {
         startConnector("disabled", Map.of(
                 "value.converter", JsonConverter.class.getName(), "value.converter.schemas.enable", "false"));

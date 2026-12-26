@@ -33,7 +33,8 @@ final class FakeBlobStore implements BlobStore {
         List<Block> list = new ArrayList<>();
         for (int i = 0; i < blocks.length; i++) {
             byte[] data = blocks[i].getBytes(StandardCharsets.UTF_8);
-            String id = reuseIds ? old.blocks.get(i).id : "block-" + i + "-" + Arrays.hashCode(data);
+            String id = reuseIds && i < old.blocks.size() ? old.blocks.get(i).id
+                    : "block-" + i + "-" + Arrays.hashCode(data);
             list.add(new Block(id, data));
         }
         blobs.put(blob, new Blob(old == null ? 1 : old.version + 1, list));

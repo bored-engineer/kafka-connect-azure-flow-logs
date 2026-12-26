@@ -2,9 +2,7 @@ package com.github.boredengineer.kafka.connect.azure.flowlogs;
 
 import com.github.boredengineer.kafka.connect.azure.flowlogs.BlobEvent.Position;
 
-import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 
@@ -22,7 +20,7 @@ final class BlobTracker {
 
     private static final class State {
         BlobPosition position;
-        final List<Position> events = new ArrayList<>();
+        final Map<Integer, Position> events = new HashMap<>();
         int undelivered;
         boolean unread;
         long lastUsed;
@@ -32,6 +30,7 @@ final class BlobTracker {
     private final TreeMap<Position, Long> unfinished = new TreeMap<>();
     /** By partition, the offset after the last message that was consumed. */
     private final Map<Integer, Long> consumed = new HashMap<>();
+    private int pendingBlobs;
 
     synchronized boolean knows(BlobRef blob) {
         return blobs.containsKey(blob);
@@ -52,8 +51,10 @@ final class BlobTracker {
     /** Registers an event and marks the blob as needing a read. */
     synchronized void received(BlobRef blob, Position event, long timestamp, long now) {
         State state = blobs.get(blob);
-        state.events.add(event);
-        unfinished.put(event, timestamp < 0 ? now : Math.min(timestamp, now));
+        if (state.events.isEmpty()) pendingBlobs++;
+        // All notifications for a blob settle together. Only its earliest offset in each partition gates commits.
+        Position first = state.events.computeIfAbsent(event.partition(), ignored -> event);
+        unfinished.merge(first, timestamp < 0 ? now : Math.min(timestamp, now), Math::min);
         state.unread = true;
         state.lastUsed = now;
     }
@@ -88,10 +89,15 @@ final class BlobTracker {
     }
 
     private void settle(State state) {
-        if (state.undelivered == 0 && !state.unread) {
-            state.events.forEach(unfinished::remove);
+        if (state.undelivered == 0 && !state.unread && !state.events.isEmpty()) {
+            state.events.values().forEach(unfinished::remove);
             state.events.clear();
+            pendingBlobs--;
         }
+    }
+
+    synchronized int pendingBlobs() {
+        return pendingBlobs;
     }
 
     /** By partition, the offset to resume from after a restart. */

@@ -55,6 +55,7 @@ public final class FlowLogSourceConfig extends AbstractConfig {
     static final String STORAGE_TIMEOUT_MS = "storage.timeout.ms";
     static final String READ_THREADS = "read.threads";
     static final String READ_MAX_BYTES = "read.max.bytes";
+    static final String READ_MAX_PENDING_BLOBS = "read.max.pending.blobs";
     static final String READ_RETRY_MS = "read.retry.ms";
     static final String AZURE_TENANT_ID = "azure.tenant.id";
     static final String AZURE_CLIENT_ID = "azure.client.id";
@@ -106,6 +107,9 @@ public final class FlowLogSourceConfig extends AbstractConfig {
             .define(READ_MAX_BYTES, Type.INT, 8 * 1024 * 1024, Range.between(1024, 512 * 1024 * 1024),
                     Importance.LOW, "Maximum bytes in a single blob read. Larger backlogs are read in several steps. "
                             + "A single record must fit in this limit or the task fails.")
+            .define(READ_MAX_PENDING_BLOBS, Type.INT, 1024, Range.atLeast(1), Importance.MEDIUM,
+                    "Pause fetching new Event Hubs messages at this many unfinished blobs per task. A fetched "
+                            + "batch may add blobs beyond the threshold.")
             .define(READ_RETRY_MS, Type.LONG, 10_000L, Range.atLeast(1), Importance.LOW,
                     "How long to wait before retrying a blob that could not be read.")
             .define(AZURE_TENANT_ID, Type.STRING, null, Importance.MEDIUM,
@@ -141,6 +145,11 @@ public final class FlowLogSourceConfig extends AbstractConfig {
 
     boolean failOnMalformed() {
         return "fail".equals(getString(MALFORMED_DATA_POLICY));
+    }
+
+    boolean startsAtLatest() {
+        String override = originalsStrings().get(EVENTHUB_CONSUMER_PREFIX + ConsumerConfig.AUTO_OFFSET_RESET_CONFIG);
+        return "latest".equals(override == null ? getString(EVENTHUB_AUTO_OFFSET_RESET) : override);
     }
 
     Set<String> containers() {
@@ -209,6 +218,8 @@ public final class FlowLogSourceConfig extends AbstractConfig {
         }
         props.putAll(originalsWithPrefix(EVENTHUB_CONSUMER_PREFIX));
         props.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false);
+        // The task commits an explicit starting position for a new partition. An expired checkpoint must fail.
+        if (startsAtLatest()) props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "none");
         return new KafkaConsumer<>(props);
     }
 

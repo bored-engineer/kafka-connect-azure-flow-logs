@@ -12,6 +12,7 @@ import org.apache.kafka.common.header.internals.RecordHeaders;
 import org.apache.kafka.common.record.TimestampType;
 import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.errors.ConnectException;
+import org.apache.kafka.connect.errors.RetriableException;
 import org.apache.kafka.connect.source.SourceRecord;
 import org.apache.kafka.connect.source.SourceTaskContext;
 import org.apache.kafka.connect.storage.OffsetStorageReader;
@@ -246,6 +247,27 @@ class FlowLogSourceTaskTest {
     }
 
     @Test
+    void readsChangedPrefixWhenBlobGrowsWithReusedBlockIdsAfterRestart() throws Exception {
+        event(URL, store.commitRecords(BLOB, List.of(record(1))));
+        deliver(poll());
+        restart();
+        event(URL, store.replaceWithSameBlockIds(BLOB, "{\"records\":[", record(2), "," + record(3), "]}"));
+        assertEquals(List.of(record(2), record(3)), values(poll()));
+    }
+
+    @Test
+    void identicalRecommitDoesNotReplayAfterRestart() throws Exception {
+        long length = store.commitRecords(BLOB, List.of(record(1)));
+        event(URL, length);
+        deliver(poll());
+        restart();
+        assertEquals(length, store.commitRecords(BLOB, List.of(record(1))));
+        event(URL, length);
+        assertEquals(List.of(), poll());
+        assertEquals(1, finished());
+    }
+
+    @Test
     void leavesOversizedRecordEventUncommitted() throws Exception {
         restart("read.max.bytes", "1024");
         event(URL, store.commitRecords(BLOB, List.of(record(1), "{\"data\":\"" + "x".repeat(2048) + "\"}")));
@@ -342,12 +364,63 @@ class FlowLogSourceTaskTest {
     }
 
     @Test
+    void latestCommitsTheInitialOffsetBeforeProcessingAndResumesFromIt() throws Exception {
+        restart("eventhub.auto.offset.reset", "latest", "malformed.data.policy", "fail");
+        eventHub.updateEndOffsets(Map.of(PARTITION, 0L));
+        failCommits = true;
+        assertThrows(RetriableException.class, this::poll);
+        failCommits = false;
+        assertEquals(List.of(), poll());
+        OffsetAndMetadata checkpoint = eventHub.committed(Set.of(PARTITION)).get(PARTITION);
+        assertEquals(new OffsetAndMetadata(0), checkpoint);
+        message("not JSON");
+        assertThrows(ConnectException.class, this::poll);
+
+        restart("eventhub.auto.offset.reset", "latest", "malformed.data.policy", "fail");
+        eventHub.updateEndOffsets(Map.of(PARTITION, 1L));
+        eventHub.commitSync(Map.of(PARTITION, checkpoint));
+        message("not JSON");
+        assertThrows(ConnectException.class, this::poll);
+        assertEquals(0, finished());
+    }
+
+    @Test
     void failsWithoutCommittingATruncatedBlob() throws Exception {
         restart("malformed.data.policy", "fail");
         event(URL, store.commit(BLOB, "{\"records\":[", record(1)));
         assertThrows(ConnectException.class, this::poll);
         assertEquals(0, finished());
         assertEquals(0, metric("skipped-blobs-total"));
+    }
+
+    @Test
+    void failModeValidatesSeparatorsAndTheCompleteFooter() throws Exception {
+        for (String invalid : List.of(record(1) + ",," + record(2) + "]}",
+                record(1) + "]", record(1) + "]}{}")) {
+            restart("malformed.data.policy", "fail");
+            event(URL, store.commit(BLOB, "{\"records\":[", invalid));
+            assertThrows(ConnectException.class, this::poll);
+            assertEquals(0, finished());
+        }
+    }
+
+    @Test
+    void pausesFetchingWhileThePendingBlobLimitIsReached() throws Exception {
+        restart("read.max.pending.blobs", "1", "read.retry.ms", "100");
+        BlobRef other = BlobRef.parse(URL.replace("0022", "0033"));
+        long firstLength = store.commitRecords(BLOB, List.of(record(1)));
+        long secondLength = store.commitRecords(other, List.of(record(2)));
+        store.failure = new IllegalStateException("storage is down");
+        event(URL, firstLength);
+        assertEquals(List.of(), poll());
+        event(other.url(), secondLength);
+        store.failure = null;
+        List<SourceRecord> first = poll();
+        if (first.isEmpty()) first = poll();
+        assertEquals(List.of(record(1)), values(first));
+        assertEquals(1, eventHub.position(PARTITION));
+        deliver(first);
+        assertEquals(List.of(record(2)), values(poll()));
     }
 
     @Test
@@ -450,6 +523,18 @@ class FlowLogSourceTaskTest {
         restart("output.format", "ocsf");
         event(URL, store.commitRecords(BLOB, List.of(ocsfRecord(5, 4))));
         assertEquals(range(5, 9), flows(poll()));
+    }
+
+    @Test
+    void replacementOcsfFlowsHaveDifferentIdsAtTheSamePosition() throws Exception {
+        restart("output.format", "ocsf");
+        event(URL, store.commitRecords(BLOB, List.of(ocsfRecord(0, 1))));
+        List<SourceRecord> first = poll();
+        deliver(first);
+        event(URL, store.commitRecords(BLOB, List.of(ocsfRecord(1, 1))));
+        List<SourceRecord> replacement = poll();
+        assertEquals(range(1, 2), flows(replacement));
+        assertFalse(uids(first).equals(uids(replacement)));
     }
 
     @Test
