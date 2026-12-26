@@ -32,6 +32,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -75,6 +76,7 @@ public class FlowLogSourceTask extends SourceTask {
     private String topic;
     private Set<String> containers;
     private Consumer<byte[], byte[]> consumer;
+    private volatile PullNotifications pull;
     private BlobStore store;
     private FlowLogReader reader;
     private ExecutorService readers;
@@ -82,6 +84,10 @@ public class FlowLogSourceTask extends SourceTask {
     private FlowLogMetrics metrics;
     private int maxPendingBlobs;
     private boolean initialOffsetsReady;
+    private final Map<PullNotifications.Delivery, Set<BlobRef>> pullDeliveries = new LinkedHashMap<>();
+    private Future<Map<Map<String, String>, Map<String, Object>>> checkpointRead;
+    private Map<Map<String, String>, BlobRef> checkpointCandidates;
+    private long nextCheckpointRead;
 
     private final BlobTracker tracker = new BlobTracker();
     /** Blobs with bytes left to read, in the order to read them, and the time from which to do so. */
@@ -121,27 +127,50 @@ public class FlowLogSourceTask extends SourceTask {
     @Override
     public void start(Map<String, String> props) {
         FlowLogSourceConfig config = new FlowLogSourceConfig(props);
-        start(config, config.createConsumer(), config.createBlobStore());
+        BlobStore store = config.createBlobStore();
+        if (config.usesEventHubs()) {
+            start(config, config.createConsumer(), store);
+        } else {
+            PullTransport transport = switch (config.getString(FlowLogSourceConfig.NOTIFICATION_SOURCE)) {
+                case FlowLogSourceConfig.STORAGE_QUEUE -> new StorageQueueTransport(config);
+                case FlowLogSourceConfig.EVENT_GRID -> new EventGridPullTransport(config);
+                default -> throw new IllegalStateException("Unknown pull notification source");
+            };
+            start(config, transport, store);
+        }
     }
 
     void start(FlowLogSourceConfig config, Consumer<byte[], byte[]> consumer, BlobStore store) {
+        this.consumer = consumer;
+        String eventHub = config.getString(FlowLogSourceConfig.EVENTHUB_NAME);
+        String partitions = config.originalsStrings().get(FlowLogSourceConfig.TASK_PARTITIONS).replace(',', '-');
+        initialize(config, store, eventHub, partitions);
+        this.initialOffsetsReady = !config.startsAtLatest();
+        // Assigned rather than subscribed: a rebalance could move a blob while its records are in flight.
+        consumer.assign(config.taskPartitions().stream().map(p -> new TopicPartition(eventHub, p)).toList());
+    }
+
+    void start(FlowLogSourceConfig config, PullTransport transport, BlobStore store) {
+        String source = config.getString(FlowLogSourceConfig.NOTIFICATION_SOURCE);
+        initialize(config, store, source, source);
+        pull = new PullNotifications(transport,
+                config.getInt(FlowLogSourceConfig.NOTIFICATION_MAX_IN_FLIGHT), metrics);
+        pull.start();
+    }
+
+    private void initialize(FlowLogSourceConfig config, BlobStore store, String fallbackName, String partitions) {
         this.config = config;
         this.topic = config.getString(FlowLogSourceConfig.TOPIC);
         this.containers = config.containers();
-        this.consumer = consumer;
         this.store = store;
         this.reader = new FlowLogReader(store, config.getInt(FlowLogSourceConfig.READ_MAX_BYTES), config.failOnMalformed());
         this.maxPendingBlobs = config.getInt(FlowLogSourceConfig.READ_MAX_PENDING_BLOBS);
-        this.initialOffsetsReady = !config.startsAtLatest();
         this.readers = Executors.newFixedThreadPool(
                 config.getInt(FlowLogSourceConfig.READ_THREADS), daemon("flowlog-reader"));
         this.completedReads = new ExecutorCompletionService<>(readers);
-        // Assigned rather than subscribed: a rebalance could move a blob while its records are in flight.
-        String eventHub = config.getString(FlowLogSourceConfig.EVENTHUB_NAME);
-        consumer.assign(config.taskPartitions().stream().map(p -> new TopicPartition(eventHub, p)).toList());
-        String connector = config.originalsStrings().getOrDefault("name", eventHub);
-        String partitions = config.originalsStrings().get(FlowLogSourceConfig.TASK_PARTITIONS).replace(',', '-');
-        metrics = new FlowLogMetrics(connector, partitions, tracker);
+        String connector = config.originalsStrings().getOrDefault("name", fallbackName);
+        metrics = new FlowLogMetrics(connector, partitions,
+                now -> pull == null ? tracker.oldestUnfinishedAgeMs(now) : pull.oldestAgeMs(now));
     }
 
     private static ThreadFactory daemon(String name) {
@@ -154,13 +183,22 @@ public class FlowLogSourceTask extends SourceTask {
 
     @Override
     public List<SourceRecord> poll() throws InterruptedException {
-        if (!initialOffsetsReady) initializeLatestOffsets();
-        commit(false);
+        if (pull == null) {
+            if (!initialOffsetsReady) initializeLatestOffsets();
+            commit(false);
+        } else {
+            pull.checkFailure();
+            settlePullDeliveries();
+            pull.allowReceive(tracker.pendingBlobs() < maxPendingBlobs
+                    && tracker.pendingCheckpoints() < maxPendingBlobs);
+        }
         List<SourceRecord> records = List.of();
         if (splitting.isEmpty()) {
             long now = System.currentTimeMillis();
             if (activeReads.isEmpty() && unread.values().stream().noneMatch(from -> from <= now)) {
-                if (tracker.pendingBlobs() < maxPendingBlobs) {
+                if (pull != null) {
+                    acceptPull(pull.poll(READ_WAIT_MS));
+                } else if (tracker.pendingBlobs() < maxPendingBlobs) {
                     accept(receive());
                 } else {
                     long nextRead = unread.values().stream().mapToLong(Long::longValue).min().orElse(now + POLL_WAIT_MS);
@@ -171,6 +209,69 @@ public class FlowLogSourceTask extends SourceTask {
         }
         if (!splitting.isEmpty()) records = split();
         return records.isEmpty() ? null : records;
+    }
+
+    private void acceptPull(List<PullNotifications.Delivery> deliveries) {
+        if (deliveries.isEmpty()) return;
+        long now = System.currentTimeMillis();
+        tracker.evictIdleSince(now - IDLE_BLOB_MS);
+        Map<PullNotifications.Delivery, Set<BlobRef>> accepted = new LinkedHashMap<>();
+        Set<BlobRef> wanted = new LinkedHashSet<>();
+        for (PullNotifications.Delivery delivery : deliveries) {
+            Set<BlobRef> blobs = new LinkedHashSet<>();
+            try {
+                if (delivery.payload.length == 0) throw new IOException("empty notification");
+                for (BlobEvent event : BlobEvent.parse(0, delivery.sequence, delivery.timestamp, delivery.payload)) {
+                    BlobRef blob = blobOf(event);
+                    if (blob != null) blobs.add(blob);
+                }
+            } catch (IOException e) {
+                metrics.malformedMessages.increment();
+                checkMalformed("Invalid Azure notification JSON", e);
+                log.warn("Skipping malformed Azure notification", e);
+            }
+            wanted.addAll(blobs);
+            accepted.put(delivery, blobs);
+        }
+        loadPositions(wanted, now);
+        accepted.forEach((delivery, blobs) -> {
+            int index = 0;
+            for (BlobRef blob : blobs) {
+                unread.putIfAbsent(blob, now);
+                tracker.received(blob, new BlobEvent.Position(0, delivery.sequence, index++), delivery.timestamp, now);
+            }
+        });
+        pullDeliveries.putAll(accepted);
+    }
+
+    /** Broker callbacks alone do not prove that Connect flushed a source offset. */
+    private void settlePullDeliveries() throws InterruptedException {
+        if (checkpointRead != null && checkpointRead.isDone()) {
+            try {
+                Map<Map<String, String>, Map<String, Object>> offsets = checkpointRead.get();
+                checkpointCandidates.forEach((partition, blob) -> tracker.checkpointed(blob, offsets.get(partition)));
+            } catch (ExecutionException e) {
+                log.warn("Could not confirm source offsets for Azure notifications, will retry", e.getCause());
+            } finally {
+                checkpointRead = null;
+                checkpointCandidates = null;
+            }
+        }
+        pullDeliveries.entrySet().removeIf(entry -> {
+            if (entry.getKey().finished()) return true;
+            if (!entry.getValue().stream().allMatch(tracker::durable)) return false;
+            entry.getKey().complete();
+            return true;
+        });
+        long now = System.currentTimeMillis();
+        if (checkpointRead == null && tracker.pendingCheckpoints() > 0 && now >= nextCheckpointRead) {
+            Map<Map<String, String>, BlobRef> candidates = tracker.settledCheckpoints();
+            if (!candidates.isEmpty()) {
+                checkpointCandidates = candidates;
+                checkpointRead = readers.submit(() -> context.offsetStorageReader().offsets(candidates.keySet()));
+                nextCheckpointRead = now + POLL_WAIT_MS;
+            }
+        }
     }
 
     private void initializeLatestOffsets() {
@@ -465,7 +566,7 @@ public class FlowLogSourceTask extends SourceTask {
         headers.addString(HEADER_CONTAINER, blob.container());
         headers.addString(HEADER_BLOB, blob.blobName());
         headers.addLong(HEADER_OFFSET, record.before().position());
-        return new SourceRecord(
+        SourceRecord source = new SourceRecord(
                 blob.sourcePartition(),
                 after.toOffset(),
                 topic,
@@ -476,6 +577,8 @@ public class FlowLogSourceTask extends SourceTask {
                 value,
                 timestamp,
                 headers);
+        if (pull != null) tracker.emitted(blob, after);
+        return source;
     }
 
     /**
@@ -515,6 +618,7 @@ public class FlowLogSourceTask extends SourceTask {
     @Override
     public void stop() {
         try {
+            if (pull != null) pull.close();
             if (readers != null) readers.shutdownNow();
             if (consumer != null) {
                 long closeDeadline = System.nanoTime() + COMMIT_TIMEOUT.toNanos();

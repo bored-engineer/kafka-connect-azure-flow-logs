@@ -35,12 +35,12 @@ after minute 3:  {"records":[ | {record 1} | ,{record 2} | ,{record 3} | ]}
 The connector uses byte offsets to emit records added before the closing `]}`:
 
 1. The commit (Put Block List) raises a `Microsoft.Storage.BlobCreated` event. Despite its name, it is raised on every commit, not only the first.
-2. Event Grid forwards the event to an event hub, with the blob's URL as the partition key. All events for a blob land in one partition. Event Grid can deliver notifications out of order.
-3. The connector reads the event through the event hub's Kafka endpoint, and fetches the blob's list of committed blocks.
+2. Event Grid forwards the event to the configured notification service. With Event Hubs, the blob URL is the partition key. Event Grid can deliver notifications out of order.
+3. The connector receives the notification and fetches the blob's list of committed blocks.
 4. When the ETag changes, it verifies the bytes before the stored position against a fingerprint. Azure permits different bytes under the same block ID. A changed prefix restarts the read from the beginning. A partial OCSF offset also verifies the record before skipping previously emitted tuples.
 5. It reads the bytes at and after the stored position. Each range read is conditional on the ETag from step 3. If the blob changes during the read, it starts again from step 3.
 6. It emits each new record to Kafka, and stops before the closing `]}`, which is where the next block will go.
-7. The event is committed once all of those records are in Kafka.
+7. Event Hubs progress is committed once all of those records are in Kafka. The pull modes acknowledge a notification once its records are in Kafka and their source offsets are stored.
 
 ### How close to real time
 
@@ -48,31 +48,64 @@ Network Watcher sets the pace, with one commit per minute for each interface. In
 
 ### Scaling and delivery
 
-The event hub's partitions are divided among up to `tasks.max` tasks, so no two tasks read the same blob. The Connect workers need no inbound endpoint.
+With Event Hubs, partitions are divided among up to `tasks.max` tasks, so no two tasks read the same blob. Each Queue Storage or Event Grid pull connector uses one task, which can still read several blobs in parallel. Give each deployment its own queue or queue-mode subscription. The Connect workers need no inbound endpoint.
 
-The position in each blob is the Connect source offset, down to the flow with OCSF output, so the connector resumes there after a restart. Late, duplicate and merged events trigger a check of the current blob. Delivery is at-least-once, or exactly-once if the workers run with `exactly.once.source.support=enabled`.
+The position in each blob is the Connect source offset, down to the flow with OCSF output, so the connector resumes there after a restart. Late, duplicate and merged events trigger a check of the current blob. The pull modes provide at-least-once delivery and renew leases while records or checkpoints are pending. Event Hubs also supports exactly-once delivery when workers run with `exactly.once.source.support=enabled`.
 
 ## Setup
 
 [VNet flow logs](https://learn.microsoft.com/en-us/azure/network-watcher/vnet-flow-logs-manage) must already be enabled and written to a storage account. Existing NSG flow logs work too, but Azure no longer lets new ones be created.
 
-[`examples/setup.sh`](examples/setup.sh) creates the event hub, the Event Grid forwarding and the role assignments for an existing storage account:
+All modes need **Storage Blob Data Reader** on the flow log storage account. Choose a notification input when creating the connector:
+
+| Input | When to use it | Example |
+| --- | --- | --- |
+| **Queue Storage** | Recommended for cost-sensitive deployments. Event Grid Basic and Queue Storage charge for usage, with no provisioned throughput unit | [connector-storage-queue.json](examples/connector-storage-queue.json) |
+| **Event Grid pull** | Use an Event Grid Standard namespace you already operate or need for native HTTP pull | [connector-eventgrid.json](examples/connector-eventgrid.json) |
+| **Event Hubs through Kafka** | Use partition-based scaling, replay of retained notifications, or exactly-once Kafka delivery | [connector.json](examples/connector.json) |
+
+### Queue Storage
+
+Create an Azure Storage queue. Give the connector **Storage Queue Data Contributor** on the queue so it can receive, update visibility, and delete messages. The connector also supports a queue SAS token with process and update permissions.
+
+Create an Event Grid subscription on the flow log storage account. Set `storage_id` to its Azure resource ID and `queue_id` to the destination queue resource ID in the form `<queue-storage-account-id>/queueServices/default/queues/<queue-name>`.
+
+```bash
+az eventgrid event-subscription create --source-resource-id "$storage_id" \
+  --name kafka-flowlogs-queue --endpoint-type storagequeue --endpoint "$queue_id" \
+  --event-delivery-schema cloudeventschemav1_0 \
+  --included-event-types Microsoft.Storage.BlobCreated \
+  --subject-begins-with /blobServices/default/containers/insights-logs- \
+  --subject-ends-with /PT1H.json --advanced-filter data.api StringIn PutBlockList
+```
+
+For a restricted queue account, follow [Azure's managed identity and networking requirements](https://learn.microsoft.com/en-us/azure/event-grid/handler-storage-queues).
+
+### Event Grid pull
+
+Create an Event Grid Standard namespace and a namespace topic. [Forward the storage account's system topic to the namespace topic](https://learn.microsoft.com/en-us/azure/event-grid/handler-event-grid-namespace-topic) using its managed identity. Apply the same event type, subject and API filters shown above to the forwarding subscription. Then [create a queue-mode subscription](https://learn.microsoft.com/en-us/azure/event-grid/create-view-manage-event-subscriptions) on the namespace topic. Use its namespace endpoint, topic and subscription names in the connector. Grant the connector identity the [`Microsoft.EventGrid/events/receive/action` data permission](https://learn.microsoft.com/en-us/azure/role-based-access-control/permissions/integration#microsofteventgrid) or configure a namespace access key.
+
+### Event Hubs
+
+Use Standard or above for the Kafka endpoint. [`examples/setup.sh`](examples/setup.sh) creates the event hub, forwarding and role assignments for an existing storage account:
 
 ```bash
 examples/setup.sh <resource-group> <storage-account> <event-hubs-namespace> <connector-object-id>
 ```
 
-It creates 32 partitions, the Standard tier's maximum. That caps the number of tasks and can't be changed later on that tier. The connector's identity needs **Azure Event Hubs Data Receiver** on the event hub and **Storage Blob Data Reader** on the storage account.
+It creates 32 partitions, the Standard tier's maximum. That caps the number of tasks and can't be changed later on that tier. The connector's identity needs **Azure Event Hubs Data Receiver** on the event hub.
 
 If you set up the forwarding yourself, `PartitionKey` must be the dynamic value `data.url`. Without it, tasks can read the same blob at once and emit duplicates.
 
-Download the plugin zip from the [latest release](https://github.com/bored-engineer/kafka-connect-azure-flow-logs/releases/latest), or build it. Building needs JDK 17, and also runs the tests:
+### Install the connector
+
+Download the plugin zip from the [latest release](https://github.com/bored-engineer/kafka-connect-azure-flow-logs/releases/latest), or build it. Building needs JDK 17 and also runs the tests:
 
 ```bash
 ./gradlew build
 ```
 
-The zip is then in `build/distributions`. Unzip it into a directory on the workers' `plugin.path`, then create a connector from [`examples/connector.json`](examples/connector.json). Its `StringConverter` writes Azure's JSON unchanged; see [below](#with-or-without-a-schema) for the alternatives.
+The zip is then in `build/distributions`. Unzip it into a directory on the workers' `plugin.path`, then create a connector using the example for your notification input. The examples use `StringConverter` to write Azure's JSON unchanged. See [converter options](#with-or-without-a-schema) for typed output.
 
 ## Records
 
@@ -142,8 +175,14 @@ The key and headers are the same as for raw records, and the timestamp is the fl
 | `topic` | required | Kafka topic to write to |
 | `output.format` | `raw` | `raw` for Azure's structure, or `ocsf` for [OCSF events](#ocsf-output) |
 | `malformed.data.policy` | `skip` | `skip` keeps the default handling described below. `fail` stops the task on malformed input |
-| `eventhub.namespace` | required | `<name>.servicebus.windows.net`, Standard tier or above |
-| `eventhub.name` | required | Event hub that receives the events |
+| `notification.source` | `eventhubs` | `eventhubs`, `storage-queue`, or `eventgrid` |
+| `notification.max.in.flight` | `32` | Maximum number of leased notifications in either pull mode |
+| `queue.endpoint`, `queue.name` | required for `storage-queue` | Queue service URL and queue name |
+| `queue.sas.token` | | Defaults to Microsoft Entra ID |
+| `eventgrid.endpoint`, `eventgrid.topic`, `eventgrid.subscription` | required for `eventgrid` | Namespace URL, topic and queue-mode subscription |
+| `eventgrid.access.key` | | Defaults to Microsoft Entra ID |
+| `eventhub.namespace` | required for `eventhubs` | `<name>.servicebus.windows.net`, Standard tier or above |
+| `eventhub.name` | required for `eventhubs` | Event hub that receives the events |
 | `eventhub.connection.string` | | Instead of Entra ID. Needs Listen rights |
 | `eventhub.group.id` | connector name | Consumer group that progress is stored under |
 | `eventhub.auto.offset.reset` | `earliest` | Where to start without stored progress |
@@ -154,32 +193,35 @@ The key and headers are the same as for raw records, and the timestamp is the fl
 | `storage.timeout.ms` | `60000` | Per request |
 | `read.threads` | `8` | Blobs each task reads in parallel |
 | `read.max.bytes` | `8388608` | Maximum size of a blob read and of an individual Azure JSON record. Larger backlogs take several reads |
-| `read.max.pending.blobs` | `1024` | Pauses Event Hubs fetches when this many blobs are unfinished per task. A fetched batch can add blobs beyond the threshold |
+| `read.max.pending.blobs` | `1024` | Pauses notification fetches when this many blobs are unfinished per task. A fetched batch can add blobs beyond the threshold |
 | `read.retry.ms` | `10000` | Delay before retrying a blob that could not be read |
 | `azure.tenant.id`, `azure.client.id`, `azure.client.secret` | | Service principal, or `azure.client.id` alone for a user-assigned managed identity. Otherwise `DefaultAzureCredential` |
 
 ## Behaviour to know about
 
-- **First start.** With `earliest`, retained events are read and each of their blobs is read from its beginning. With `latest`, the connector saves each new partition's end offset before processing new messages. An expired `latest` checkpoint fails the task so it can be reset explicitly.
+- **First start.** Pull modes read notifications still available on their queue or subscription. For Event Hubs, `earliest` starts with retained events, and `latest` saves each new partition's end offset before processing new messages. An expired `latest` checkpoint fails the task so it can be reset explicitly.
 - **Errors.** Being denied access to the event hub or a blob fails the task. Other storage errors are retried. If an Azure JSON record exceeds `read.max.bytes`, increase the limit and restart the task to resume.
-- **Malformed data.** By default, invalid Event Hubs JSON, malformed blobs, and malformed OCSF records or tuples are logged and skipped. In raw mode, invalid JSON still produces its original text with `StringConverter` or an empty struct with a typed converter. Raw records with an invalid timestamp are published without a source timestamp. With `malformed.data.policy=fail`, the task validates each changed blob as a complete JSON document and stops before committing the affected Event Hubs message when it detects malformed input.
-- **More partitions.** After adding partitions (Premium or Dedicated tier), restart the connector so that they are read.
+- **Malformed data.** By default, invalid notification JSON, malformed blobs, and malformed OCSF records or tuples are logged and skipped. In raw mode, invalid JSON still produces its original text with `StringConverter` or an empty struct with a typed converter. Raw records with an invalid timestamp are published without a source timestamp. With `malformed.data.policy=fail`, the task validates each changed blob as a complete JSON document and stops before acknowledging or committing the affected notification.
+- **Pull redelivery.** Notifications whose leases expire become eligible for redelivery. Connect uses its stored blob offset to resume and can replay records whose offsets were still pending when the task stopped.
+- **More Event Hubs partitions.** After adding partitions (Premium or Dedicated tier), restart the connector so that they are read.
 - **Hourly rollover.** The last minute of an hour is written to the old blob about 30 seconds into the next hour. Records are read in order within each blob. Records from different hours can arrive out of timestamp order.
 - **Offsets** accumulate at one small key per blob, so one per interface per hour, in the Connect offsets topic.
 
 ## Monitoring
 
-Each task exposes JMX metrics on its Connect worker under `kafka.connect.azure.flowlogs:type=source-task-metrics,connector=<name>,partitions=<assigned IDs>`. Partition IDs are joined with hyphens. Counters reset when the task restarts.
+Each task exposes JMX metrics on its Connect worker under `kafka.connect.azure.flowlogs:type=source-task-metrics,connector=<name>,partitions=<scope>`. The scope is the assigned Event Hubs partition IDs joined with hyphens, or the pull input name. Counters reset when the task restarts.
 
 | Metric | Meaning |
 | --- | --- |
-| `oldest-unfinished-event-age-ms` | Age of the oldest accepted Event Hubs notification still pending. Uses the message timestamp when available and reports zero when all accepted events are finished |
+| `oldest-unfinished-event-age-ms` | Age of the oldest accepted notification still pending. Uses the message timestamp when available and reports zero when all accepted events are finished |
 | `blob-read-retries-total` | Blob reads rescheduled after a storage error |
 | `skipped-blobs-total` | Blob reads skipped because the blob was missing or malformed |
 | `skipped-tuples-total` | Malformed flow tuples skipped in OCSF mode |
-| `malformed-event-messages-total` | Event Hubs messages that could not be parsed as JSON |
+| `malformed-event-messages-total` | Notifications that could not be parsed as JSON |
 | `malformed-records-total` | Azure records with invalid JSON, structure, or timestamps |
 | `eventhub-commit-failures-total` | Failed attempts to commit Event Hubs offsets |
+| `notification-ack-failures-total` | Failed requests to acknowledge pull notifications |
+| `notification-leases-lost-total` | Pull notification leases that expired or were lost |
 
 ## What has been tested
 

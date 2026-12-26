@@ -8,11 +8,17 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * A local stand-in for the Blob Storage REST API, so that the end-to-end test exercises the real Azure SDK
@@ -25,17 +31,45 @@ final class FakeAzure implements AutoCloseable {
 
     private final HttpServer storage;
     private final FakeBlobStore blobs = new FakeBlobStore();
+    private final ConcurrentLinkedQueue<String> queue = new ConcurrentLinkedQueue<>();
+    final AtomicInteger queueDeletes = new AtomicInteger();
     final List<String> ranges = new ArrayList<>();
 
     FakeAzure() throws IOException {
         storage = HttpServer.create(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0);
         storage.setExecutor(Executors.newCachedThreadPool());
         storage.createContext("/", exchange -> handle(exchange, this::serveBlob));
+        storage.createContext("/acct/notifications/messages", exchange -> handle(exchange, this::serveQueue));
         storage.start();
     }
 
     String storageHost() {
         return "127.0.0.1:" + storage.getAddress().getPort();
+    }
+
+    void enqueue(String payload) {
+        queue.add(payload);
+    }
+
+    private void serveQueue(HttpExchange exchange) throws IOException {
+        if ("DELETE".equals(exchange.getRequestMethod())) {
+            queueDeletes.incrementAndGet();
+            respond(exchange, 204, "application/xml", new byte[0]);
+            return;
+        }
+        String message = queue.poll();
+        String body = "<QueueMessagesList/>";
+        if (message != null) {
+            String date = DateTimeFormatter.RFC_1123_DATE_TIME.format(ZonedDateTime.now(ZoneOffset.UTC).plusMinutes(1));
+            body = """
+                    <QueueMessagesList><QueueMessage>
+                      <MessageId>message-id</MessageId><InsertionTime>%1$s</InsertionTime>
+                      <ExpirationTime>%1$s</ExpirationTime><TimeNextVisible>%1$s</TimeNextVisible>
+                      <PopReceipt>receipt</PopReceipt><DequeueCount>1</DequeueCount><MessageText>%2$s</MessageText>
+                    </QueueMessage></QueueMessagesList>
+                    """.formatted(date, Base64.getEncoder().encodeToString(message.getBytes(StandardCharsets.UTF_8)));
+        }
+        respond(exchange, 200, "application/xml", body.getBytes(StandardCharsets.UTF_8));
     }
 
     static String url(String storageHost, String blobName) {

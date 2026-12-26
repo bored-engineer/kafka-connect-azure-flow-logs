@@ -3,7 +3,9 @@ package com.github.boredengineer.kafka.connect.azure.flowlogs;
 import com.github.boredengineer.kafka.connect.azure.flowlogs.BlobEvent.Position;
 
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 
 /**
@@ -20,6 +22,7 @@ final class BlobTracker {
 
     private static final class State {
         BlobPosition position;
+        BlobPosition lastEmitted;
         final Map<Integer, Position> events = new HashMap<>();
         int undelivered;
         boolean unread;
@@ -31,6 +34,7 @@ final class BlobTracker {
     /** By partition, the offset after the last message that was consumed. */
     private final Map<Integer, Long> consumed = new HashMap<>();
     private int pendingBlobs;
+    private final Set<BlobRef> pendingCheckpoints = new HashSet<>();
 
     synchronized boolean knows(BlobRef blob) {
         return blobs.containsKey(blob);
@@ -100,6 +104,38 @@ final class BlobTracker {
         return pendingBlobs;
     }
 
+    /** A pull receipt must wait for the last emitted offset as well as Kafka delivery. */
+    synchronized void emitted(BlobRef blob, BlobPosition offset) {
+        State state = blobs.get(blob);
+        state.lastEmitted = offset;
+        pendingCheckpoints.add(blob);
+    }
+
+    synchronized int pendingCheckpoints() {
+        return pendingCheckpoints.size();
+    }
+
+    synchronized Map<Map<String, String>, BlobRef> settledCheckpoints() {
+        Map<Map<String, String>, BlobRef> result = new HashMap<>();
+        for (BlobRef blob : pendingCheckpoints) {
+            if (blobs.get(blob).events.isEmpty()) result.put(blob.sourcePartition(), blob);
+        }
+        return result;
+    }
+
+    synchronized void checkpointed(BlobRef blob, Map<String, Object> offset) {
+        State state = blobs.get(blob);
+        if (state.lastEmitted != null && state.lastEmitted.equals(BlobPosition.fromOffset(offset))) {
+            state.lastEmitted = null;
+            pendingCheckpoints.remove(blob);
+        }
+    }
+
+    synchronized boolean durable(BlobRef blob) {
+        State state = blobs.get(blob);
+        return state == null || (state.events.isEmpty() && state.lastEmitted == null);
+    }
+
     /** By partition, the offset to resume from after a restart. */
     synchronized Map<Integer, Long> committable() {
         Map<Integer, Long> offsets = new HashMap<>(consumed);
@@ -118,6 +154,6 @@ final class BlobTracker {
     /** Drops idle blobs. If one is seen again its position is reloaded from the committed source offset. */
     synchronized void evictIdleSince(long cutoff) {
         blobs.values().removeIf(state ->
-                state.lastUsed < cutoff && state.undelivered == 0 && !state.unread && state.events.isEmpty());
+                state.lastUsed < cutoff && state.events.isEmpty() && state.lastEmitted == null);
     }
 }

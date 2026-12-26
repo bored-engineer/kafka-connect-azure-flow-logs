@@ -1,0 +1,13 @@
+{
+  "name": "azure-flowlogs",
+  "config": {
+    "connector.class": "com.github.boredengineer.kafka.connect.azure.flowlogs.FlowLogSourceConnector",
+    "tasks.max": "1",
+    "key.converter": "org.apache.kafka.connect.storage.StringConverter",
+    "value.converter": "org.apache.kafka.connect.storage.StringConverter",
+    "topic": "azure-flowlogs",
+    "notification.source": "storage-queue",
+    "queue.endpoint": "https://<account>.queue.core.windows.net",
+    "queue.name": "flowlogs"
+  }
+}

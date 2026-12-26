@@ -127,6 +127,11 @@ class EndToEndTest {
         config.put("eventhub.consumer.security.protocol", "PLAINTEXT");
         config.put("storage.account.key", Base64.getEncoder().encodeToString("secret".getBytes()));
         config.put("storage.allowed.hosts", azure.storageHost());
+        if ("storage-queue".equals(overrides.get("notification.source"))) {
+            config.put("queue.endpoint", "http://" + azure.storageHost() + "/acct");
+            config.put("queue.name", "notifications");
+            config.put("queue.sas.token", "sig=test");
+        }
         config.putAll(overrides);
         connect.configureConnector("flowlog", config);
         connect.assertions().assertConnectorAndExactlyNumTasksAreRunning("flowlog", 1, "task should start");
@@ -137,6 +142,21 @@ class EndToEndTest {
     void stop() {
         if (connect != null) connect.stop();
         if (azure != null) azure.close();
+    }
+
+    @Test
+    void queueAcknowledgesOnlyAfterConnectStoresTheBlobOffset() throws Exception {
+        startConnector("disabled", Map.of("notification.source", "storage-queue", "tasks.max", "4"));
+        String message = azure.write(BLOB, records(2));
+        azure.enqueue(message);
+        assertEquals(records(2), consume(connect, 2));
+        eventually("queue message deleted after Connect persisted the offset", () -> azure.queueDeletes.get() == 1);
+
+        stopConnector();
+        azure.enqueue(message);
+        resumeConnector(1);
+        eventually("redelivered notification deleted", () -> azure.queueDeletes.get() == 2);
+        assertEquals(2, connect.kafka().consumeAll(1_000, "flows").count());
     }
 
     @Test

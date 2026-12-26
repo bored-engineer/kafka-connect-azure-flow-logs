@@ -3,6 +3,7 @@ package com.github.boredengineer.kafka.connect.azure.flowlogs;
 import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.common.KafkaException;
 import org.apache.kafka.common.PartitionInfo;
+import org.apache.kafka.common.config.Config;
 import org.apache.kafka.common.config.ConfigDef;
 import org.apache.kafka.connect.connector.Task;
 import org.apache.kafka.connect.errors.ConnectException;
@@ -26,9 +27,9 @@ public class FlowLogSourceConnector extends SourceConnector {
 
     @Override
     public void start(Map<String, String> props) {
-        new FlowLogSourceConfig(props); // fail fast on invalid configuration
+        FlowLogSourceConfig config = new FlowLogSourceConfig(props);
         this.props = new HashMap<>(props);
-        this.props.putIfAbsent(FlowLogSourceConfig.EVENTHUB_GROUP_ID, props.get("name"));
+        if (config.usesEventHubs()) this.props.putIfAbsent(FlowLogSourceConfig.EVENTHUB_GROUP_ID, props.get("name"));
     }
 
     @Override
@@ -42,14 +43,18 @@ public class FlowLogSourceConnector extends SourceConnector {
      */
     @Override
     public List<Map<String, String>> taskConfigs(int maxTasks) {
-        List<Integer> partitions = partitions(new FlowLogSourceConfig(props));
+        FlowLogSourceConfig config = new FlowLogSourceConfig(props);
+        if (!config.usesEventHubs()) {
+            return maxTasks > 0 ? List.of(new HashMap<>(props)) : List.of();
+        }
+        List<Integer> partitions = partitions(config);
         List<Map<String, String>> configs = new ArrayList<>();
         for (List<Integer> group :
                 ConnectorUtils.groupPartitions(partitions, Math.min(maxTasks, partitions.size()))) {
-            Map<String, String> config = new HashMap<>(props);
-            config.put(FlowLogSourceConfig.TASK_PARTITIONS,
+            Map<String, String> taskConfig = new HashMap<>(props);
+            taskConfig.put(FlowLogSourceConfig.TASK_PARTITIONS,
                     group.stream().map(String::valueOf).collect(Collectors.joining(",")));
-            configs.add(config);
+            configs.add(taskConfig);
         }
         return configs;
     }
@@ -76,9 +81,28 @@ public class FlowLogSourceConnector extends SourceConnector {
     }
 
     @Override
+    public Config validate(Map<String, String> connectorConfig) {
+        Config validation = super.validate(connectorConfig);
+        String source = notificationSource(connectorConfig);
+        List<String> required = FlowLogSourceConfig.REQUIRED_NOTIFICATION_SETTINGS.getOrDefault(source, List.of());
+        validation.configValues().forEach(value -> {
+            if (required.contains(value.name()) && (value.value() == null || value.value().toString().isBlank())) {
+                value.addErrorMessage(value.name() + " is required for notification.source=" + source);
+            }
+        });
+        return validation;
+    }
+
+    @Override
     public ExactlyOnceSupport exactlyOnceSupport(Map<String, String> connectorConfig) {
-        // Each record carries the exact position to resume from, and no two tasks share a blob.
-        return ExactlyOnceSupport.SUPPORTED;
+        // Event Hubs assigns each blob to one partition. A pull lease only protects an individual notification.
+        return FlowLogSourceConfig.EVENT_HUBS.equals(notificationSource(connectorConfig))
+                ? ExactlyOnceSupport.SUPPORTED : ExactlyOnceSupport.UNSUPPORTED;
+    }
+
+    private static String notificationSource(Map<String, String> config) {
+        String source = config.get(FlowLogSourceConfig.NOTIFICATION_SOURCE);
+        return source == null ? FlowLogSourceConfig.EVENT_HUBS : source.trim();
     }
 
     @Override

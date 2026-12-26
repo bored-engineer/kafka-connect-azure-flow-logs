@@ -38,6 +38,18 @@ public final class FlowLogSourceConfig extends AbstractConfig {
     static final String MALFORMED_DATA_POLICY = "malformed.data.policy";
     static final String FORMAT_RAW = "raw";
     static final String FORMAT_OCSF = "ocsf";
+    static final String NOTIFICATION_SOURCE = "notification.source";
+    static final String EVENT_HUBS = "eventhubs";
+    static final String STORAGE_QUEUE = "storage-queue";
+    static final String EVENT_GRID = "eventgrid";
+    static final String QUEUE_ENDPOINT = "queue.endpoint";
+    static final String QUEUE_NAME = "queue.name";
+    static final String QUEUE_SAS_TOKEN = "queue.sas.token";
+    static final String EVENTGRID_ENDPOINT = "eventgrid.endpoint";
+    static final String EVENTGRID_TOPIC = "eventgrid.topic";
+    static final String EVENTGRID_SUBSCRIPTION = "eventgrid.subscription";
+    static final String EVENTGRID_ACCESS_KEY = "eventgrid.access.key";
+    static final String NOTIFICATION_MAX_IN_FLIGHT = "notification.max.in.flight";
     static final String EVENTHUB_NAMESPACE = "eventhub.namespace";
     static final String EVENTHUB_NAME = "eventhub.name";
     static final String EVENTHUB_CONNECTION_STRING = "eventhub.connection.string";
@@ -61,6 +73,11 @@ public final class FlowLogSourceConfig extends AbstractConfig {
     static final String AZURE_CLIENT_ID = "azure.client.id";
     static final String AZURE_CLIENT_SECRET = "azure.client.secret";
 
+    static final Map<String, List<String>> REQUIRED_NOTIFICATION_SETTINGS = Map.of(
+            EVENT_HUBS, List.of(EVENTHUB_NAMESPACE, EVENTHUB_NAME),
+            STORAGE_QUEUE, List.of(QUEUE_ENDPOINT, QUEUE_NAME),
+            EVENT_GRID, List.of(EVENTGRID_ENDPOINT, EVENTGRID_TOPIC, EVENTGRID_SUBSCRIPTION));
+
     static final ConfigDef CONFIG_DEF = new ConfigDef()
             .define(TOPIC, Type.STRING, ConfigDef.NO_DEFAULT_VALUE, new ConfigDef.NonEmptyString(), Importance.HIGH,
                     "Kafka topic to write flow log records to.")
@@ -69,12 +86,15 @@ public final class FlowLogSourceConfig extends AbstractConfig {
                             + "or 'ocsf' for one OCSF " + OcsfSchema.VERSION + " Network Activity event per flow "
                             + "tuple. Both have a schema, and the value.converter decides whether to write it.")
             .define(MALFORMED_DATA_POLICY, Type.STRING, "skip", ConfigDef.ValidString.in("skip", "fail"),
-                    Importance.MEDIUM, "How to handle malformed Event Hubs JSON, flow log blobs and records, "
+                    Importance.MEDIUM, "How to handle malformed notification JSON, flow log blobs and records, "
                             + "and OCSF tuples. 'skip' keeps the default handling. 'fail' stops the task.")
-            .define(EVENTHUB_NAMESPACE, Type.STRING, ConfigDef.NO_DEFAULT_VALUE, new ConfigDef.NonEmptyString(),
+            .define(NOTIFICATION_SOURCE, Type.STRING, EVENT_HUBS,
+                    ConfigDef.ValidString.in(EVENT_HUBS, STORAGE_QUEUE, EVENT_GRID), Importance.HIGH,
+                    "Azure service from which the connector receives blob notifications.")
+            .define(EVENTHUB_NAMESPACE, Type.STRING, null,
                     Importance.HIGH, "Host name of the Event Hubs namespace, e.g. my-namespace.servicebus.windows.net. "
                             + "Needs the Standard tier or above.")
-            .define(EVENTHUB_NAME, Type.STRING, ConfigDef.NO_DEFAULT_VALUE, new ConfigDef.NonEmptyString(),
+            .define(EVENTHUB_NAME, Type.STRING, null,
                     Importance.HIGH, "Event hub that Event Grid forwards blob events to, using the blob URL "
                             + "(data.url) as the partition key.")
             .define(EVENTHUB_CONNECTION_STRING, Type.PASSWORD, null, Importance.MEDIUM,
@@ -89,6 +109,20 @@ public final class FlowLogSourceConfig extends AbstractConfig {
                     throw new ConfigException(name, value, "The connector commits events after their records are delivered");
                 }
             }, Importance.LOW, "Must be false. The connector manages Event Hubs offsets.")
+            .define(QUEUE_ENDPOINT, Type.STRING, null, FlowLogSourceConfig::validatePullEndpoint, Importance.HIGH,
+                    "Queue Storage service endpoint, e.g. https://mystorage.queue.core.windows.net.")
+            .define(QUEUE_NAME, Type.STRING, null, Importance.HIGH, "Queue receiving the Event Grid notifications.")
+            .define(QUEUE_SAS_TOKEN, Type.PASSWORD, null, Importance.MEDIUM,
+                    "Queue SAS token with process and update permissions. Defaults to Microsoft Entra ID.")
+            .define(EVENTGRID_ENDPOINT, Type.STRING, null, FlowLogSourceConfig::validatePullEndpoint, Importance.HIGH,
+                    "HTTPS endpoint of the Event Grid namespace.")
+            .define(EVENTGRID_TOPIC, Type.STRING, null, Importance.HIGH, "Event Grid namespace topic.")
+            .define(EVENTGRID_SUBSCRIPTION, Type.STRING, null, Importance.HIGH,
+                    "Queue-mode subscription on the Event Grid namespace topic.")
+            .define(EVENTGRID_ACCESS_KEY, Type.PASSWORD, null, Importance.MEDIUM,
+                    "Event Grid namespace access key. Defaults to Microsoft Entra ID.")
+            .define(NOTIFICATION_MAX_IN_FLIGHT, Type.INT, 32, Range.between(1, 32), Importance.MEDIUM,
+                    "Maximum number of leased notifications for Queue Storage and Event Grid pull.")
             .define(STORAGE_CONTAINERS, Type.LIST,
                     "insights-logs-flowlogflowevent,insights-logs-networksecuritygroupflowevent", Importance.MEDIUM,
                     "Containers holding flow logs. Events for any other container are ignored.")
@@ -108,7 +142,7 @@ public final class FlowLogSourceConfig extends AbstractConfig {
                     Importance.LOW, "Maximum bytes in a single blob read. Larger backlogs are read in several steps. "
                             + "A single record must fit in this limit or the task fails.")
             .define(READ_MAX_PENDING_BLOBS, Type.INT, 1024, Range.atLeast(1), Importance.MEDIUM,
-                    "Pause fetching new Event Hubs messages at this many unfinished blobs per task. A fetched "
+                    "Pause fetching new notifications at this many unfinished blobs per task. A fetched "
                             + "batch may add blobs beyond the threshold.")
             .define(READ_RETRY_MS, Type.LONG, 10_000L, Range.atLeast(1), Importance.LOW,
                     "How long to wait before retrying a blob that could not be read.")
@@ -124,6 +158,11 @@ public final class FlowLogSourceConfig extends AbstractConfig {
 
     public FlowLogSourceConfig(Map<String, String> props) {
         super(CONFIG_DEF, props);
+        for (String required : REQUIRED_NOTIFICATION_SETTINGS.get(getString(NOTIFICATION_SOURCE))) {
+            if (getString(required) == null || getString(required).isBlank()) {
+                throw new ConfigException(required + " is required for notification.source=" + getString(NOTIFICATION_SOURCE));
+            }
+        }
         if (getPassword(STORAGE_ACCOUNT_KEY) != null && getPassword(STORAGE_SAS_TOKEN) != null) {
             throw new ConfigException("Set only one of " + STORAGE_ACCOUNT_KEY + " and " + STORAGE_SAS_TOKEN);
         }
@@ -137,6 +176,27 @@ public final class FlowLogSourceConfig extends AbstractConfig {
             throw new ConfigException(OUTPUT_FORMAT + "=" + FORMAT_OCSF
                     + " needs a value.converter that supports schemas, such as an Avro converter or JsonConverter");
         }
+    }
+
+    private static void validatePullEndpoint(String name, Object value) {
+        if (value == null) return;
+        URI uri;
+        try {
+            uri = URI.create((String) value);
+        } catch (IllegalArgumentException e) {
+            throw new ConfigException(name + " must be a valid HTTPS endpoint");
+        }
+        String host = uri.getHost();
+        boolean localQueue = QUEUE_ENDPOINT.equals(name)
+                && ("localhost".equalsIgnoreCase(host) || "127.0.0.1".equals(host) || "[::1]".equals(host));
+        if (host == null || uri.getRawUserInfo() != null || uri.getRawQuery() != null || uri.getRawFragment() != null
+                || !("https".equalsIgnoreCase(uri.getScheme()) || (localQueue && "http".equalsIgnoreCase(uri.getScheme())))) {
+            throw new ConfigException(name + " must be an HTTPS endpoint without embedded credentials");
+        }
+    }
+
+    boolean usesEventHubs() {
+        return EVENT_HUBS.equals(getString(NOTIFICATION_SOURCE));
     }
 
     boolean isOcsf() {
@@ -233,7 +293,7 @@ public final class FlowLogSourceConfig extends AbstractConfig {
                 Duration.ofMillis(getLong(STORAGE_TIMEOUT_MS)));
     }
 
-    private TokenCredential tokenCredential() {
+    TokenCredential tokenCredential() {
         if (tokenCredential == null) {
             String tenantId = getString(AZURE_TENANT_ID);
             String clientId = getString(AZURE_CLIENT_ID);
@@ -251,7 +311,7 @@ public final class FlowLogSourceConfig extends AbstractConfig {
         return tokenCredential;
     }
 
-    private String secret(String name) {
+    String secret(String name) {
         Password password = getPassword(name);
         return password == null ? null : password.value();
     }

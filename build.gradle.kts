@@ -28,6 +28,8 @@ dependencies {
 
     implementation(platform("com.azure:azure-sdk-bom:$azureVersion"))
     implementation("com.azure:azure-storage-blob")
+    implementation("com.azure:azure-storage-queue")
+    implementation("com.azure:azure-messaging-eventgrid-namespaces")
     implementation("com.azure:azure-identity")
     implementation("com.fasterxml.jackson.core:jackson-databind")
 
@@ -146,6 +148,7 @@ val connectPlugin = tasks.register<Sync>("connectPlugin") {
         from(configurations.runtimeClasspath)
     }
     from("README.md", "LICENSE")
+    from("examples") { into("examples") }
     into("licenses") {
         from(bundledLicenses)
     }

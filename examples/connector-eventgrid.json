@@ -1,0 +1,14 @@
+{
+  "name": "azure-flowlogs",
+  "config": {
+    "connector.class": "com.github.boredengineer.kafka.connect.azure.flowlogs.FlowLogSourceConnector",
+    "tasks.max": "1",
+    "key.converter": "org.apache.kafka.connect.storage.StringConverter",
+    "value.converter": "org.apache.kafka.connect.storage.StringConverter",
+    "topic": "azure-flowlogs",
+    "notification.source": "eventgrid",
+    "eventgrid.endpoint": "https://<namespace-hostname>",
+    "eventgrid.topic": "flowlogs",
+    "eventgrid.subscription": "connect"
+  }
+}
