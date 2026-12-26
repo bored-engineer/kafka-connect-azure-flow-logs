@@ -81,8 +81,13 @@ class PullSourceTaskTest {
     }
 
     private void start(String source) {
-        if (task != null) task.stop();
         Map<String, String> props = config(source);
+        initialize(props);
+        task.start(new FlowLogSourceConfig(props), transport, store);
+    }
+
+    private void initialize(Map<String, String> props) {
+        if (task != null) task.stop();
         task = new FlowLogSourceTask();
         task.initialize(new SourceTaskContext() {
             @Override
@@ -108,7 +113,6 @@ class PullSourceTaskTest {
                 };
             }
         });
-        task.start(new FlowLogSourceConfig(props), transport, store);
     }
 
     @AfterEach
@@ -117,15 +121,18 @@ class PullSourceTaskTest {
     }
 
     private void event(String token, BlobRef... blobs) {
+        long now = System.currentTimeMillis();
+        transport.messages.add(new PullTransport.Lease("notification", token, notification(blobs), now, now + 60_000));
+    }
+
+    private static byte[] notification(BlobRef... blobs) {
         List<String> notifications = new ArrayList<>();
         for (BlobRef blob : blobs) {
             notifications.add("""
                     {"specversion":"1.0","type":"Microsoft.Storage.BlobCreated","data":{"url":"%s"}}
                     """.formatted(blob.url()));
         }
-        long now = System.currentTimeMillis();
-        transport.messages.add(new PullTransport.Lease("notification", token,
-                ("[" + String.join(",", notifications) + "]").getBytes(StandardCharsets.UTF_8), now, now + 60_000));
+        return ("[" + String.join(",", notifications) + "]").getBytes(StandardCharsets.UTF_8);
     }
 
     private List<SourceRecord> pollUntil(BooleanSupplier stop) throws InterruptedException {
@@ -136,7 +143,7 @@ class PullSourceTaskTest {
             if (batch != null) records.addAll(batch);
             if (!records.isEmpty()) break;
         }
-        assertTrue(!records.isEmpty() || stop.getAsBoolean(), "timed out waiting for pull source");
+        assertTrue(!records.isEmpty() || stop.getAsBoolean(), "timed out waiting for notification source");
         return records;
     }
 
@@ -144,6 +151,31 @@ class PullSourceTaskTest {
         List<SourceRecord> result = pollUntil(() -> false);
         assertEquals(1, result.size());
         return result.get(0);
+    }
+
+    @Test
+    void amqpCheckpointWaitsForDurableConnectOffset() throws Exception {
+        Map<String, String> props = FlowLogSourceTaskTest.config();
+        props.put("eventhub.protocol", "amqp");
+        props.put("eventhub.checkpoint.endpoint", "https://example.blob.core.windows.net");
+        props.put("eventhub.checkpoint.container", "checkpoints");
+        initialize(props);
+        AmqpNotificationsTest.Hub hub = new AmqpNotificationsTest.Hub();
+        hub.bounds.put(3, new NativeEventHub.Bounds(0, 0, false));
+        hub.events.put(3, List.of(new NativeEventHub.Event(0, System.currentTimeMillis(), notification(BLOB))));
+        AmqpNotificationsTest.Checkpoints checkpoints = new AmqpNotificationsTest.Checkpoints();
+        store.commitRecords(BLOB, List.of("{\"n\":1}"));
+        task.start(new FlowLogSourceConfig(props), hub, checkpoints, store);
+
+        SourceRecord record = readOne();
+        task.commitRecord(record, null);
+        int reads = offsetReads.get();
+        pollUntil(() -> offsetReads.get() > reads);
+        assertEquals(0, checkpoints.next(3));
+
+        committed.put(record.sourcePartition(), new HashMap<>(record.sourceOffset()));
+        pollUntil(() -> checkpoints.next(3) == 1);
+        assertEquals(1, checkpoints.next(3));
     }
 
     @ParameterizedTest

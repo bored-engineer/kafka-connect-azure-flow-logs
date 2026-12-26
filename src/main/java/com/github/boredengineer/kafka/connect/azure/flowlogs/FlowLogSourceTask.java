@@ -77,6 +77,7 @@ public class FlowLogSourceTask extends SourceTask {
     private Set<String> containers;
     private Consumer<byte[], byte[]> consumer;
     private volatile PullNotifications pull;
+    private volatile AmqpNotifications amqp;
     private BlobStore store;
     private FlowLogReader reader;
     private ExecutorService readers;
@@ -84,7 +85,7 @@ public class FlowLogSourceTask extends SourceTask {
     private FlowLogMetrics metrics;
     private int maxPendingBlobs;
     private boolean initialOffsetsReady;
-    private final Map<PullNotifications.Delivery, Set<BlobRef>> pullDeliveries = new LinkedHashMap<>();
+    private final Map<NotificationReceipt, Set<BlobRef>> handledNotifications = new LinkedHashMap<>();
     private Future<Map<Map<String, String>, Map<String, Object>>> checkpointRead;
     private Map<Map<String, String>, BlobRef> checkpointCandidates;
     private long nextCheckpointRead;
@@ -128,7 +129,10 @@ public class FlowLogSourceTask extends SourceTask {
     public void start(Map<String, String> props) {
         FlowLogSourceConfig config = new FlowLogSourceConfig(props);
         BlobStore store = config.createBlobStore();
-        if (config.usesEventHubs()) {
+        if (config.usesAmqp()) {
+            AmqpCheckpointStore checkpoints = new AzureAmqpCheckpointStore(config);
+            start(config, new AzureNativeEventHub(config), checkpoints, store);
+        } else if (config.usesEventHubs()) {
             start(config, config.createConsumer(), store);
         } else {
             PullTransport transport = switch (config.getString(FlowLogSourceConfig.NOTIFICATION_SOURCE)) {
@@ -158,6 +162,14 @@ public class FlowLogSourceTask extends SourceTask {
         pull.start();
     }
 
+    void start(FlowLogSourceConfig config, NativeEventHub hub, AmqpCheckpointStore checkpoints, BlobStore store) {
+        String partitions = config.originalsStrings().get(FlowLogSourceConfig.TASK_PARTITIONS).replace(',', '-');
+        initialize(config, store, config.getString(FlowLogSourceConfig.EVENTHUB_NAME), partitions);
+        amqp = new AmqpNotifications(hub, checkpoints, config.taskPartitions(),
+                config.getInt(FlowLogSourceConfig.AMQP_MAX_IN_FLIGHT), config.startsAtLatest(), metrics);
+        amqp.start();
+    }
+
     private void initialize(FlowLogSourceConfig config, BlobStore store, String fallbackName, String partitions) {
         this.config = config;
         this.topic = config.getString(FlowLogSourceConfig.TOPIC);
@@ -169,8 +181,11 @@ public class FlowLogSourceTask extends SourceTask {
                 config.getInt(FlowLogSourceConfig.READ_THREADS), daemon("flowlog-reader"));
         this.completedReads = new ExecutorCompletionService<>(readers);
         String connector = config.originalsStrings().getOrDefault("name", fallbackName);
-        metrics = new FlowLogMetrics(connector, partitions,
-                now -> pull == null ? tracker.oldestUnfinishedAgeMs(now) : pull.oldestAgeMs(now));
+        metrics = new FlowLogMetrics(connector, partitions, now -> {
+            if (pull != null) return pull.oldestAgeMs(now);
+            if (amqp != null) return amqp.oldestAgeMs(now);
+            return tracker.oldestUnfinishedAgeMs(now);
+        });
     }
 
     private static ThreadFactory daemon(String name) {
@@ -183,21 +198,31 @@ public class FlowLogSourceTask extends SourceTask {
 
     @Override
     public List<SourceRecord> poll() throws InterruptedException {
-        if (pull == null) {
+        if (consumer != null) {
             if (!initialOffsetsReady) initializeLatestOffsets();
             commit(false);
         } else {
-            pull.checkFailure();
-            settlePullDeliveries();
-            pull.allowReceive(tracker.pendingBlobs() < maxPendingBlobs
-                    && tracker.pendingCheckpoints() < maxPendingBlobs);
+            if (pull != null) {
+                pull.checkFailure();
+                pull.allowReceive(tracker.pendingBlobs() < maxPendingBlobs
+                        && tracker.pendingCheckpoints() < maxPendingBlobs);
+            } else {
+                amqp.checkFailure();
+            }
+            settleNotifications();
         }
         List<SourceRecord> records = List.of();
         if (splitting.isEmpty()) {
             long now = System.currentTimeMillis();
             if (activeReads.isEmpty() && unread.values().stream().noneMatch(from -> from <= now)) {
                 if (pull != null) {
-                    acceptPull(pull.poll(READ_WAIT_MS));
+                    acceptNotifications(pull.poll(READ_WAIT_MS));
+                } else if (amqp != null) {
+                    if (tracker.pendingBlobs() < maxPendingBlobs && tracker.pendingCheckpoints() < maxPendingBlobs) {
+                        acceptNotifications(amqp.poll(READ_WAIT_MS));
+                    } else {
+                        Thread.sleep(READ_WAIT_MS);
+                    }
                 } else if (tracker.pendingBlobs() < maxPendingBlobs) {
                     accept(receive());
                 } else {
@@ -211,17 +236,18 @@ public class FlowLogSourceTask extends SourceTask {
         return records.isEmpty() ? null : records;
     }
 
-    private void acceptPull(List<PullNotifications.Delivery> deliveries) {
+    private void acceptNotifications(List<? extends NotificationReceipt> deliveries) {
         if (deliveries.isEmpty()) return;
         long now = System.currentTimeMillis();
         tracker.evictIdleSince(now - IDLE_BLOB_MS);
-        Map<PullNotifications.Delivery, Set<BlobRef>> accepted = new LinkedHashMap<>();
+        Map<NotificationReceipt, Set<BlobRef>> accepted = new LinkedHashMap<>();
         Set<BlobRef> wanted = new LinkedHashSet<>();
-        for (PullNotifications.Delivery delivery : deliveries) {
+        for (NotificationReceipt delivery : deliveries) {
             Set<BlobRef> blobs = new LinkedHashSet<>();
             try {
-                if (delivery.payload.length == 0) throw new IOException("empty notification");
-                for (BlobEvent event : BlobEvent.parse(0, delivery.sequence, delivery.timestamp, delivery.payload)) {
+                if (delivery.payload().length == 0) throw new IOException("empty notification");
+                for (BlobEvent event : BlobEvent.parse(
+                        delivery.partition(), delivery.sequence(), delivery.timestamp(), delivery.payload())) {
                     BlobRef blob = blobOf(event);
                     if (blob != null) blobs.add(blob);
                 }
@@ -238,14 +264,15 @@ public class FlowLogSourceTask extends SourceTask {
             int index = 0;
             for (BlobRef blob : blobs) {
                 unread.putIfAbsent(blob, now);
-                tracker.received(blob, new BlobEvent.Position(0, delivery.sequence, index++), delivery.timestamp, now);
+                tracker.received(blob, new BlobEvent.Position(delivery.partition(), delivery.sequence(), index++),
+                        delivery.timestamp(), now);
             }
         });
-        pullDeliveries.putAll(accepted);
+        handledNotifications.putAll(accepted);
     }
 
     /** Broker callbacks alone do not prove that Connect flushed a source offset. */
-    private void settlePullDeliveries() throws InterruptedException {
+    private void settleNotifications() throws InterruptedException {
         if (checkpointRead != null && checkpointRead.isDone()) {
             try {
                 Map<Map<String, String>, Map<String, Object>> offsets = checkpointRead.get();
@@ -257,7 +284,7 @@ public class FlowLogSourceTask extends SourceTask {
                 checkpointCandidates = null;
             }
         }
-        pullDeliveries.entrySet().removeIf(entry -> {
+        handledNotifications.entrySet().removeIf(entry -> {
             if (entry.getKey().finished()) return true;
             if (!entry.getValue().stream().allMatch(tracker::durable)) return false;
             entry.getKey().complete();
@@ -577,7 +604,7 @@ public class FlowLogSourceTask extends SourceTask {
                 value,
                 timestamp,
                 headers);
-        if (pull != null) tracker.emitted(blob, after);
+        if (consumer == null) tracker.emitted(blob, after);
         return source;
     }
 
@@ -618,8 +645,9 @@ public class FlowLogSourceTask extends SourceTask {
     @Override
     public void stop() {
         try {
-            if (pull != null) pull.close();
             if (readers != null) readers.shutdownNow();
+            if (pull != null) pull.close();
+            if (amqp != null) amqp.close();
             if (consumer != null) {
                 long closeDeadline = System.nanoTime() + COMMIT_TIMEOUT.toNanos();
                 commit(true);

@@ -51,10 +51,18 @@ public final class FlowLogSourceConfig extends AbstractConfig {
     static final String EVENTGRID_ACCESS_KEY = "eventgrid.access.key";
     static final String NOTIFICATION_MAX_IN_FLIGHT = "notification.max.in.flight";
     static final String EVENTHUB_NAMESPACE = "eventhub.namespace";
+    static final String EVENTHUB_PROTOCOL = "eventhub.protocol";
+    static final String KAFKA = "kafka";
+    static final String AMQP = "amqp";
     static final String EVENTHUB_NAME = "eventhub.name";
     static final String EVENTHUB_CONNECTION_STRING = "eventhub.connection.string";
     static final String EVENTHUB_GROUP_ID = "eventhub.group.id";
     static final String EVENTHUB_AUTO_OFFSET_RESET = "eventhub.auto.offset.reset";
+    static final String AMQP_TRANSPORT = "eventhub.amqp.transport";
+    static final String AMQP_MAX_IN_FLIGHT = "eventhub.amqp.max.in.flight.per.partition";
+    static final String CHECKPOINT_ENDPOINT = "eventhub.checkpoint.endpoint";
+    static final String CHECKPOINT_CONTAINER = "eventhub.checkpoint.container";
+    static final String CHECKPOINT_SAS_TOKEN = "eventhub.checkpoint.sas.token";
     static final String EVENTHUB_CONSUMER_PREFIX = "eventhub.consumer.";
     private static final String EVENTHUB_ENABLE_AUTO_COMMIT =
             EVENTHUB_CONSUMER_PREFIX + ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG;
@@ -77,6 +85,7 @@ public final class FlowLogSourceConfig extends AbstractConfig {
             EVENT_HUBS, List.of(EVENTHUB_NAMESPACE, EVENTHUB_NAME),
             STORAGE_QUEUE, List.of(QUEUE_ENDPOINT, QUEUE_NAME),
             EVENT_GRID, List.of(EVENTGRID_ENDPOINT, EVENTGRID_TOPIC, EVENTGRID_SUBSCRIPTION));
+    static final List<String> REQUIRED_AMQP_SETTINGS = List.of(CHECKPOINT_ENDPOINT, CHECKPOINT_CONTAINER);
 
     static final ConfigDef CONFIG_DEF = new ConfigDef()
             .define(TOPIC, Type.STRING, ConfigDef.NO_DEFAULT_VALUE, new ConfigDef.NonEmptyString(), Importance.HIGH,
@@ -93,17 +102,29 @@ public final class FlowLogSourceConfig extends AbstractConfig {
                     "Azure service from which the connector receives blob notifications.")
             .define(EVENTHUB_NAMESPACE, Type.STRING, null,
                     Importance.HIGH, "Host name of the Event Hubs namespace, e.g. my-namespace.servicebus.windows.net. "
-                            + "Needs the Standard tier or above.")
+                            + "The Kafka endpoint needs the Standard tier or above.")
+            .define(EVENTHUB_PROTOCOL, Type.STRING, KAFKA, ConfigDef.ValidString.in(KAFKA, AMQP), Importance.HIGH,
+                    "Protocol used to receive Event Hubs notifications.")
             .define(EVENTHUB_NAME, Type.STRING, null,
                     Importance.HIGH, "Event hub that Event Grid forwards blob events to, using the blob URL "
                             + "(data.url) as the partition key.")
             .define(EVENTHUB_CONNECTION_STRING, Type.PASSWORD, null, Importance.MEDIUM,
                     "Event Hubs connection string with Listen rights. If unset, Microsoft Entra ID is used.")
             .define(EVENTHUB_GROUP_ID, Type.STRING, null, Importance.LOW,
-                    "Consumer group under which progress is stored in Event Hubs. Defaults to the connector name.")
+                    "Event Hubs consumer group. Defaults to the connector name for Kafka or $Default for AMQP.")
             .define(EVENTHUB_AUTO_OFFSET_RESET, Type.STRING, "earliest",
                     ConfigDef.ValidString.in("earliest", "latest"), Importance.LOW,
                     "Where to start in the event hub if the consumer group has no stored progress.")
+            .define(AMQP_TRANSPORT, Type.STRING, AMQP, ConfigDef.ValidString.in(AMQP, "websockets"),
+                    Importance.LOW, "Use TCP AMQP or AMQP over WebSockets on HTTPS port 443.")
+            .define(AMQP_MAX_IN_FLIGHT, Type.INT, 128, Range.between(1, 1024), Importance.MEDIUM,
+                    "Maximum number of uncheckpointed AMQP notifications buffered per Event Hubs partition.")
+            .define(CHECKPOINT_ENDPOINT, Type.STRING, null, FlowLogSourceConfig::validatePullEndpoint,
+                    Importance.HIGH, "Blob service URL for Event Hubs AMQP checkpoints and ownership.")
+            .define(CHECKPOINT_CONTAINER, Type.STRING, null, Importance.HIGH,
+                    "Existing blob container dedicated to Event Hubs AMQP checkpoints.")
+            .define(CHECKPOINT_SAS_TOKEN, Type.PASSWORD, null, Importance.MEDIUM,
+                    "Checkpoint storage SAS token with read and write permissions. Defaults to Microsoft Entra ID.")
             .define(EVENTHUB_ENABLE_AUTO_COMMIT, Type.BOOLEAN, false, (name, value) -> {
                 if (Boolean.TRUE.equals(value)) {
                     throw new ConfigException(name, value, "The connector commits events after their records are delivered");
@@ -163,6 +184,13 @@ public final class FlowLogSourceConfig extends AbstractConfig {
                 throw new ConfigException(required + " is required for notification.source=" + getString(NOTIFICATION_SOURCE));
             }
         }
+        if (usesAmqp()) {
+            for (String required : REQUIRED_AMQP_SETTINGS) {
+                if (getString(required) == null || getString(required).isBlank()) {
+                    throw new ConfigException(required + " is required for eventhub.protocol=amqp");
+                }
+            }
+        }
         if (getPassword(STORAGE_ACCOUNT_KEY) != null && getPassword(STORAGE_SAS_TOKEN) != null) {
             throw new ConfigException("Set only one of " + STORAGE_ACCOUNT_KEY + " and " + STORAGE_SAS_TOKEN);
         }
@@ -187,16 +215,25 @@ public final class FlowLogSourceConfig extends AbstractConfig {
             throw new ConfigException(name + " must be a valid HTTPS endpoint");
         }
         String host = uri.getHost();
-        boolean localQueue = QUEUE_ENDPOINT.equals(name)
+        boolean localStorage = (QUEUE_ENDPOINT.equals(name) || CHECKPOINT_ENDPOINT.equals(name))
                 && ("localhost".equalsIgnoreCase(host) || "127.0.0.1".equals(host) || "[::1]".equals(host));
         if (host == null || uri.getRawUserInfo() != null || uri.getRawQuery() != null || uri.getRawFragment() != null
-                || !("https".equalsIgnoreCase(uri.getScheme()) || (localQueue && "http".equalsIgnoreCase(uri.getScheme())))) {
+                || !("https".equalsIgnoreCase(uri.getScheme()) || (localStorage && "http".equalsIgnoreCase(uri.getScheme())))) {
             throw new ConfigException(name + " must be an HTTPS endpoint without embedded credentials");
         }
     }
 
     boolean usesEventHubs() {
         return EVENT_HUBS.equals(getString(NOTIFICATION_SOURCE));
+    }
+
+    boolean usesAmqp() {
+        return usesEventHubs() && AMQP.equals(getString(EVENTHUB_PROTOCOL));
+    }
+
+    String amqpConsumerGroup() {
+        String configured = getString(EVENTHUB_GROUP_ID);
+        return configured == null ? "$Default" : configured;
     }
 
     boolean isOcsf() {
@@ -208,7 +245,8 @@ public final class FlowLogSourceConfig extends AbstractConfig {
     }
 
     boolean startsAtLatest() {
-        String override = originalsStrings().get(EVENTHUB_CONSUMER_PREFIX + ConsumerConfig.AUTO_OFFSET_RESET_CONFIG);
+        String override = usesAmqp() ? null
+                : originalsStrings().get(EVENTHUB_CONSUMER_PREFIX + ConsumerConfig.AUTO_OFFSET_RESET_CONFIG);
         return "latest".equals(override == null ? getString(EVENTHUB_AUTO_OFFSET_RESET) : override);
     }
 

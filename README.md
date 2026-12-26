@@ -40,7 +40,7 @@ The connector uses byte offsets to emit records added before the closing `]}`:
 4. When the ETag changes, it verifies the bytes before the stored position against a fingerprint. Azure permits different bytes under the same block ID. A changed prefix restarts the read from the beginning. A partial OCSF offset also verifies the record before skipping previously emitted tuples.
 5. It reads the bytes at and after the stored position. Each range read is conditional on the ETag from step 3. If the blob changes during the read, it starts again from step 3.
 6. It emits each new record to Kafka, and stops before the closing `]}`, which is where the next block will go.
-7. Event Hubs progress is committed once all of those records are in Kafka. The pull modes acknowledge a notification once its records are in Kafka and their source offsets are stored.
+7. The Kafka Event Hubs consumer commits notification offsets after the records are published. AMQP checkpoints and pull acknowledgments also wait for Connect to persist the corresponding source offsets.
 
 ### How close to real time
 
@@ -50,7 +50,7 @@ Network Watcher sets the pace, with one commit per minute for each interface. In
 
 With Event Hubs, partitions are divided among up to `tasks.max` tasks, so no two tasks read the same blob. Each Queue Storage or Event Grid pull connector uses one task, which can still read several blobs in parallel. Give each deployment its own queue or queue-mode subscription. The Connect workers need no inbound endpoint.
 
-The position in each blob is the Connect source offset, down to the flow with OCSF output, so the connector resumes there after a restart. Late, duplicate and merged events trigger a check of the current blob. The pull modes provide at-least-once delivery and renew leases while records or checkpoints are pending. Event Hubs also supports exactly-once delivery when workers run with `exactly.once.source.support=enabled`.
+The position in each blob is the Connect source offset, down to the flow with OCSF output, so the connector resumes there after a restart. Late, duplicate and merged events trigger a check of the current blob. The pull modes provide at-least-once delivery and renew leases while records or checkpoints are pending. Event Hubs over AMQP provides at-least-once delivery. Event Hubs over Kafka also supports exactly-once delivery when workers run with `exactly.once.source.support=enabled`.
 
 ## Setup
 
@@ -62,7 +62,8 @@ All modes need **Storage Blob Data Reader** on the flow log storage account. Cho
 | --- | --- | --- |
 | **Queue Storage** | Recommended for cost-sensitive deployments. Event Grid Basic and Queue Storage charge for usage, with no provisioned throughput unit | [connector-storage-queue.json](examples/connector-storage-queue.json) |
 | **Event Grid pull** | Use an Event Grid Standard namespace you already operate or need for native HTTP pull | [connector-eventgrid.json](examples/connector-eventgrid.json) |
-| **Event Hubs through Kafka** | Use partition-based scaling, replay of retained notifications, or exactly-once Kafka delivery | [connector.json](examples/connector.json) |
+| **Event Hubs over Kafka** | Use partition-based scaling and retained notifications on Standard or higher, with support for exactly-once Kafka delivery | [connector.json](examples/connector.json) |
+| **Event Hubs over AMQP** | Use partition-based scaling and retained notifications with Azure's native protocol | [connector-eventhub-amqp.json](examples/connector-eventhub-amqp.json) |
 
 ### Queue Storage
 
@@ -87,7 +88,7 @@ Create an Event Grid Standard namespace and a namespace topic. [Forward the stor
 
 ### Event Hubs
 
-Use Standard or above for the Kafka endpoint. [`examples/setup.sh`](examples/setup.sh) creates the event hub, forwarding and role assignments for an existing storage account:
+The connector uses Kafka to consume Event Hubs by default. That endpoint requires Standard or above. [`examples/setup.sh`](examples/setup.sh) creates a Standard event hub, forwarding and role assignments for an existing storage account. The provisioned event hub works with either protocol:
 
 ```bash
 examples/setup.sh <resource-group> <storage-account> <event-hubs-namespace> <connector-object-id>
@@ -96,6 +97,10 @@ examples/setup.sh <resource-group> <storage-account> <event-hubs-namespace> <con
 It creates 32 partitions, the Standard tier's maximum. That caps the number of tasks and can't be changed later on that tier. The connector's identity needs **Azure Event Hubs Data Receiver** on the event hub.
 
 If you set up the forwarding yourself, `PartitionKey` must be the dynamic value `data.url`. Without it, tasks can read the same blob at once and emit duplicates.
+
+For AMQP, set `eventhub.protocol=amqp` and create a checkpoint container. Give the connector **Storage Blob Data Contributor** on that container, or provide a SAS with permission to read, create, and write checkpoint blobs. Configure its Blob service endpoint and container name with `eventhub.checkpoint.endpoint` and `eventhub.checkpoint.container`. All tasks for the connector use the same container. Give each connector deployment its own Event Hubs consumer group for the hub it reads. Each partition uses an exclusive AMQP receiver and advances its checkpoint in order after Connect has stored the source offsets.
+
+For a Basic namespace, create the event hub and configure the same Event Grid forwarding and role assignments. Basic has one consumer group (`$Default`) and retains events for up to 24 hours. Verify that Event Grid delivers notifications with the blob URL as the partition key in your Basic setup before relying on it. [Azure Event Hubs tier limits](https://learn.microsoft.com/en-us/azure/event-hubs/compare-tiers), [Event Grid delivery properties](https://learn.microsoft.com/en-us/azure/event-grid/delivery-properties).
 
 ### Install the connector
 
@@ -181,12 +186,17 @@ The key and headers are the same as for raw records, and the timestamp is the fl
 | `queue.sas.token` | | Defaults to Microsoft Entra ID |
 | `eventgrid.endpoint`, `eventgrid.topic`, `eventgrid.subscription` | required for `eventgrid` | Namespace URL, topic and queue-mode subscription |
 | `eventgrid.access.key` | | Defaults to Microsoft Entra ID |
-| `eventhub.namespace` | required for `eventhubs` | `<name>.servicebus.windows.net`, Standard tier or above |
+| `eventhub.protocol` | `kafka` | `kafka` or `amqp` for Event Hubs notifications |
+| `eventhub.namespace` | required for `eventhubs` | `<name>.servicebus.windows.net` |
 | `eventhub.name` | required for `eventhubs` | Event hub that receives the events |
 | `eventhub.connection.string` | | Instead of Entra ID. Needs Listen rights |
-| `eventhub.group.id` | connector name | Consumer group that progress is stored under |
+| `eventhub.group.id` | connector name for Kafka, `$Default` for AMQP | Event Hubs consumer group |
 | `eventhub.auto.offset.reset` | `earliest` | Where to start without stored progress |
 | `eventhub.consumer.*` | | Extra settings for the Kafka consumer. `enable.auto.commit` must be false |
+| `eventhub.amqp.transport` | `amqp` | TCP AMQP or `websockets` over port 443 |
+| `eventhub.amqp.max.in.flight.per.partition` | `128` | Maximum number of received notifications waiting for a checkpoint per partition |
+| `eventhub.checkpoint.endpoint`, `eventhub.checkpoint.container` | required for `amqp` | Blob service URL and existing checkpoint container |
+| `eventhub.checkpoint.sas.token` | | Defaults to Microsoft Entra ID |
 | `storage.containers` | both flow log containers | Events for other containers are ignored |
 | `storage.allowed.hosts` | `.blob.core.windows.net`, `.blob.storage.azure.net` | Hosts that Azure credentials may be sent to. Change for sovereign clouds |
 | `storage.account.key`, `storage.sas.token` | | Instead of Entra ID |
@@ -199,7 +209,7 @@ The key and headers are the same as for raw records, and the timestamp is the fl
 
 ## Behaviour to know about
 
-- **First start.** Pull modes read notifications still available on their queue or subscription. For Event Hubs, `earliest` starts with retained events, and `latest` saves each new partition's end offset before processing new messages. An expired `latest` checkpoint fails the task so it can be reset explicitly.
+- **First start.** Pull modes read notifications still available on their queue or subscription. For Event Hubs, `earliest` starts with retained events, and `latest` saves each new partition's end position before processing new messages. AMQP fails the task if its checkpoint falls behind the oldest retained sequence. The Kafka consumer also fails on an expired checkpoint when configured for `latest`.
 - **Errors.** Being denied access to the event hub or a blob fails the task. Other storage errors are retried. If an Azure JSON record exceeds `read.max.bytes`, increase the limit and restart the task to resume.
 - **Malformed data.** By default, invalid notification JSON, malformed blobs, and malformed OCSF records or tuples are logged and skipped. In raw mode, invalid JSON still produces its original text with `StringConverter` or an empty struct with a typed converter. Raw records with an invalid timestamp are published without a source timestamp. With `malformed.data.policy=fail`, the task validates each changed blob as a complete JSON document and stops before acknowledging or committing the affected notification.
 - **Pull redelivery.** Notifications whose leases expire become eligible for redelivery. Connect uses its stored blob offset to resume and can replay records whose offsets were still pending when the task stopped.
@@ -219,7 +229,7 @@ Each task exposes JMX metrics on its Connect worker under `kafka.connect.azure.f
 | `skipped-tuples-total` | Malformed flow tuples skipped in OCSF mode |
 | `malformed-event-messages-total` | Notifications that could not be parsed as JSON |
 | `malformed-records-total` | Azure records with invalid JSON, structure, or timestamps |
-| `eventhub-commit-failures-total` | Failed attempts to commit Event Hubs offsets |
+| `eventhub-commit-failures-total` | Failed attempts to commit Kafka offsets or save AMQP checkpoints |
 | `notification-ack-failures-total` | Failed requests to acknowledge pull notifications |
 | `notification-leases-lost-total` | Pull notification leases that expired or were lost |
 

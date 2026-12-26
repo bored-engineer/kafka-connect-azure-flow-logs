@@ -12,7 +12,7 @@ hub=flowlogs
 read -r storage_id location < <(
   az storage account show -g "$rg" -n "$storage" --query '[id,primaryLocation]' -o tsv | paste -s -)
 
-# Partition keys and the Kafka endpoint need the Standard tier.
+# Use Standard so the event hub can be read over either Kafka or AMQP.
 az eventhubs namespace create -g "$rg" -n "$namespace" -l "$location" --sku Standard -o none
 az eventhubs eventhub create -g "$rg" --namespace-name "$namespace" -n "$hub" \
   --partition-count "$partitions" --cleanup-policy Delete --retention-time-in-hours 168 -o none

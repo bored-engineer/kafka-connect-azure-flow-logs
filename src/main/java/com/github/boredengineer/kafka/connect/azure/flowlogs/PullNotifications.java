@@ -26,7 +26,7 @@ final class PullNotifications implements AutoCloseable {
     private static final long MAX_IDLE_MS = 10_000;
     private static final long RETRY_MS = 1_000;
 
-    static final class Delivery {
+    static final class Delivery implements NotificationReceipt {
         final long sequence;
         final byte[] payload;
         final long timestamp;
@@ -39,11 +39,33 @@ final class PullNotifications implements AutoCloseable {
             this.timestamp = timestamp;
         }
 
-        void complete() {
+        @Override
+        public int partition() {
+            return 0;
+        }
+
+        @Override
+        public long sequence() {
+            return sequence;
+        }
+
+        @Override
+        public byte[] payload() {
+            return payload;
+        }
+
+        @Override
+        public long timestamp() {
+            return timestamp;
+        }
+
+        @Override
+        public void complete() {
             complete = true;
         }
 
-        boolean finished() {
+        @Override
+        public boolean finished() {
             return finished;
         }
     }

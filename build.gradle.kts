@@ -30,6 +30,7 @@ dependencies {
     implementation("com.azure:azure-storage-blob")
     implementation("com.azure:azure-storage-queue")
     implementation("com.azure:azure-messaging-eventgrid-namespaces")
+    implementation("com.azure:azure-messaging-eventhubs")
     implementation("com.azure:azure-identity")
     implementation("com.fasterxml.jackson.core:jackson-databind")
 

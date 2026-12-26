@@ -29,7 +29,9 @@ public class FlowLogSourceConnector extends SourceConnector {
     public void start(Map<String, String> props) {
         FlowLogSourceConfig config = new FlowLogSourceConfig(props);
         this.props = new HashMap<>(props);
-        if (config.usesEventHubs()) this.props.putIfAbsent(FlowLogSourceConfig.EVENTHUB_GROUP_ID, props.get("name"));
+        if (config.usesEventHubs() && !config.usesAmqp()) {
+            this.props.putIfAbsent(FlowLogSourceConfig.EVENTHUB_GROUP_ID, props.get("name"));
+        }
     }
 
     @Override
@@ -43,11 +45,20 @@ public class FlowLogSourceConnector extends SourceConnector {
      */
     @Override
     public List<Map<String, String>> taskConfigs(int maxTasks) {
+        if (maxTasks < 1) return List.of();
         FlowLogSourceConfig config = new FlowLogSourceConfig(props);
         if (!config.usesEventHubs()) {
-            return maxTasks > 0 ? List.of(new HashMap<>(props)) : List.of();
+            return List.of(new HashMap<>(props));
         }
-        List<Integer> partitions = partitions(config);
+        List<Integer> partitions;
+        if (config.usesAmqp()) {
+            try (NativeEventHub client = new AzureNativeEventHub(config)) {
+                partitions = client.partitionIds().stream().sorted().toList();
+            }
+        } else {
+            partitions = partitions(config);
+        }
+        if (partitions.isEmpty()) return List.of();
         List<Map<String, String>> configs = new ArrayList<>();
         for (List<Integer> group :
                 ConnectorUtils.groupPartitions(partitions, Math.min(maxTasks, partitions.size()))) {
@@ -84,10 +95,14 @@ public class FlowLogSourceConnector extends SourceConnector {
     public Config validate(Map<String, String> connectorConfig) {
         Config validation = super.validate(connectorConfig);
         String source = notificationSource(connectorConfig);
-        List<String> required = FlowLogSourceConfig.REQUIRED_NOTIFICATION_SETTINGS.getOrDefault(source, List.of());
+        List<String> required = new ArrayList<>(
+                FlowLogSourceConfig.REQUIRED_NOTIFICATION_SETTINGS.getOrDefault(source, List.of()));
+        if (FlowLogSourceConfig.EVENT_HUBS.equals(source) && FlowLogSourceConfig.AMQP.equals(eventHubProtocol(connectorConfig))) {
+            required.addAll(FlowLogSourceConfig.REQUIRED_AMQP_SETTINGS);
+        }
         validation.configValues().forEach(value -> {
             if (required.contains(value.name()) && (value.value() == null || value.value().toString().isBlank())) {
-                value.addErrorMessage(value.name() + " is required for notification.source=" + source);
+                value.addErrorMessage(value.name() + " is required for the selected notification input and protocol");
             }
         });
         return validation;
@@ -95,9 +110,15 @@ public class FlowLogSourceConnector extends SourceConnector {
 
     @Override
     public ExactlyOnceSupport exactlyOnceSupport(Map<String, String> connectorConfig) {
-        // Event Hubs assigns each blob to one partition. A pull lease only protects an individual notification.
+        // Kafka source offsets can be committed with the records in a worker transaction.
         return FlowLogSourceConfig.EVENT_HUBS.equals(notificationSource(connectorConfig))
+                && FlowLogSourceConfig.KAFKA.equals(eventHubProtocol(connectorConfig))
                 ? ExactlyOnceSupport.SUPPORTED : ExactlyOnceSupport.UNSUPPORTED;
+    }
+
+    private static String eventHubProtocol(Map<String, String> config) {
+        String protocol = config.get(FlowLogSourceConfig.EVENTHUB_PROTOCOL);
+        return protocol == null ? FlowLogSourceConfig.KAFKA : protocol.trim();
     }
 
     private static String notificationSource(Map<String, String> config) {
