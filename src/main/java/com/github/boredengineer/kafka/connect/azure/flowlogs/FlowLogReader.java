@@ -9,22 +9,19 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 
 /**
  * Reads the flow log records committed to a blob since a given {@link BlobPosition}.
  *
- * <p>Range reads are conditional on the snapshot's ETag. A new ETag requires rechecking the bytes
- * before the checkpoint because Azure can commit different bytes under the same block ID.
+ * <p>Checkpoints are verified against the committed block list. Range reads are conditional on
+ * the snapshot's ETag.
  */
 final class FlowLogReader {
 
     private static final Logger log = LoggerFactory.getLogger(FlowLogReader.class);
     private static final JsonFactory JSON = new JsonFactory();
     private static final int MAX_ATTEMPTS = 3;
-    private static final int MAX_CACHED_PREFIXES = 64;
 
     /**
      * A single flow log record and the positions around it. {@code before} says how many of its flow tuples
@@ -52,12 +49,9 @@ final class FlowLogReader {
         }
     }
 
-    private record CachedPrefix(String etag, long position, BlobContentDigest digest) {}
-
     private final BlobStore store;
     private final int maxBytes;
     private final boolean failOnMalformed;
-    private final Map<BlobRef, CachedPrefix> prefixes = new LinkedHashMap<>(16, 0.75f, true);
 
     /** @param maxBytes maximum size of one range read and of one complete record */
     FlowLogReader(BlobStore store, int maxBytes) {
@@ -88,21 +82,20 @@ final class FlowLogReader {
         BlobStore.BlockList blockList = store.committedBlocks(blob);
         String etag = blockList.etag();
         long total = blockList.totalSize();
-        BlobPosition start = from;
-        if (start.position() < 0 || start.position() > total
-                || (start.contentDigest() == null && !start.legacyBlocksMatch(blockList.blocks()))) {
-            start = BlobPosition.START;
-        }
-        BlobContentDigest digest = prefix(blob, etag, start.position());
-        if (start.contentDigest() != null && !start.contentDigest().equals(digest.value())) {
-            start = BlobPosition.START;
-            digest = new BlobContentDigest();
-        }
-        if (start != from) {
-            log.warn("Content before byte {} of blob {} changed, re-reading from the start", from.position(), blob);
+        boolean sameSnapshot = etag != null && !etag.isEmpty() && etag.equals(from.etag());
+        boolean validated = sameSnapshot && from.validated();
+        if (sameSnapshot && from.atFooter() && from.position() >= 0 && from.position() <= total
+                && (!failOnMalformed || validated)) {
+            return new ReadResult(List.of(), from, false);
         }
 
-        boolean validated = etag != null && etag.equals(from.etag()) && from.validated();
+        BlobPosition start = from;
+        if (start.position() < 0 || start.position() > total
+                || !start.blocksMatch(blockList.blocks())) {
+            log.warn("Blocks before byte {} of blob {} changed, re-reading from the start", from.position(), blob);
+            start = BlobPosition.START;
+        }
+
         if (failOnMalformed && !validated) {
             validateSnapshot(blob, etag, total);
             validated = true;
@@ -119,46 +112,20 @@ final class FlowLogReader {
         if (more && parsed.position() == start.position()) {
             throw new ReadLimitException(start.position(), maxBytes);
         }
+        BlobPosition next = BlobPosition.at(parsed.position(), blockList, validated, parsed.footer());
         List<FlowLogRecord> records = new ArrayList<>(parsed.records().size());
-        int cursor = 0;
         for (FlowLogParser.Span span : parsed.records()) {
             int offset = Math.toIntExact(span.start() - start.position());
-            digest.update(bytes, cursor, offset - cursor);
-            BlobPosition before = BlobPosition.at(span.start(), blockList, digest.value(), validated);
+            BlobPosition before = BlobPosition.at(span.start(), blockList, validated, false);
             if (offset == 0 && start.flows() > 0 && start.recordDigest() != null
                     && start.recordDigest().equals(BlobContentDigest.hash(bytes, offset, span.length()))) {
                 before = before.withFlows(start.flows(), start.recordDigest());
             }
-            digest.update(bytes, offset, span.length());
-            cursor = offset + span.length();
-            BlobPosition after = BlobPosition.at(span.end(), blockList, digest.value(), validated);
+            BlobPosition after = span.end() == parsed.position() ? next
+                    : BlobPosition.at(span.end(), blockList, validated, false);
             records.add(new FlowLogRecord(bytes, offset, span.length(), before, after));
         }
-        digest.update(bytes, cursor, Math.toIntExact(parsed.position() - start.position()) - cursor);
-        BlobPosition next = BlobPosition.at(parsed.position(), blockList, digest.value(), validated);
-        if (etag != null) {
-            synchronized (prefixes) {
-                prefixes.put(blob, new CachedPrefix(etag, next.position(), digest));
-                if (prefixes.size() > MAX_CACHED_PREFIXES) prefixes.remove(prefixes.keySet().iterator().next());
-            }
-        }
         return new ReadResult(records, next, more);
-    }
-
-    private BlobContentDigest prefix(BlobRef blob, String etag, long position) {
-        synchronized (prefixes) {
-            CachedPrefix cached = prefixes.get(blob);
-            if (cached != null && cached.position() == position && cached.etag().equals(etag)) {
-                return cached.digest().copy();
-            }
-        }
-        BlobContentDigest digest = new BlobContentDigest();
-        for (long offset = 0; offset < position; ) {
-            byte[] bytes = download(blob, etag, offset, Math.min(maxBytes, position - offset));
-            digest.update(bytes, 0, bytes.length);
-            offset += bytes.length;
-        }
-        return digest;
     }
 
     private byte[] download(BlobRef blob, String etag, long offset, long count) {

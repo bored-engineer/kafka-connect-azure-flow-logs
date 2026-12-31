@@ -42,6 +42,46 @@ class FlowLogReaderTest {
     }
 
     @Test
+    void downloadsOnlyTheSuffixAfterRestart() {
+        store.commitRecords(BLOB, List.of(A));
+        BlobPosition position = BlobPosition.fromOffset(reader.read(BLOB, BlobPosition.START).next().toOffset());
+        long initialBytes = store.downloadedBytes;
+        FlowLogReader restarted = new FlowLogReader(store, 1 << 20);
+        assertEquals(List.of(), text(restarted.read(BLOB, position)));
+        assertEquals(1, store.reads);
+
+        store.commitRecords(BLOB, List.of(A, B));
+        assertEquals(List.of(B), text(restarted.read(BLOB, position)));
+        assertEquals(2, store.reads);
+        assertEquals(("," + B + "]}").getBytes(StandardCharsets.UTF_8).length, store.downloadedBytes - initialBytes);
+    }
+
+    @Test
+    void upgradesLegacyOffsetsAtBlockBoundariesWithoutDownloadingThePrefix() {
+        store.commitRecords(BLOB, List.of(A));
+        var offset = reader.read(BLOB, BlobPosition.START).next().toOffset();
+        offset.remove("blocksDigest");
+        offset.remove("atFooter");
+        offset.put("contentDigest", "old byte fingerprint");
+        store.commitRecords(BLOB, List.of(A, B));
+        FlowLogReader.ReadResult result = reader.read(BLOB, BlobPosition.fromOffset(offset));
+        assertEquals(List.of(B), text(result));
+        assertEquals(2, store.reads);
+        assertTrue(result.next().toOffset().containsKey("blocksDigest"));
+        assertFalse(result.next().toOffset().containsKey("contentDigest"));
+    }
+
+    @Test
+    void checksTheBlockContainingAMidBlockOffset() {
+        store.commit(BLOB, "{\"records\":[", A + "," + C, "]}");
+        BlobPosition position = reader.read(BLOB, BlobPosition.START).records().get(0).after();
+        assertEquals(2, position.blockCount());
+        assertEquals(List.of(C), text(reader.read(BLOB, position)));
+        store.commit(BLOB, "{\"records\":[", B + "," + C, "]}");
+        assertEquals(List.of(B, C), text(reader.read(BLOB, position)));
+    }
+
+    @Test
     void resumesAfterAnyRecordThroughAStoredOffset() {
         store.commitRecords(BLOB, List.of(A, B, C));
         FlowLogReader.FlowLogRecord first = reader.read(BLOB, BlobPosition.START).records().get(0);

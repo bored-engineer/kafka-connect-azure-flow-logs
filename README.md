@@ -37,7 +37,7 @@ The connector uses byte offsets to emit records added before the closing `]}`:
 1. The commit (Put Block List) raises a `Microsoft.Storage.BlobCreated` event. Despite its name, it is raised on every commit, not only the first.
 2. Event Grid forwards the event to the configured notification service. With Event Hubs, the blob URL is the partition key. Event Grid can deliver notifications out of order.
 3. The connector receives the notification and fetches the blob's list of committed blocks.
-4. When the ETag changes, it verifies the bytes before the stored position against a fingerprint. Azure permits different bytes under the same block ID. A changed prefix restarts the read from the beginning. A partial OCSF offset also verifies the record before skipping previously emitted tuples.
+4. It compares the stored digest of the ordered block IDs and sizes covering the consumed bytes with the current block list, without downloading those bytes again. A mismatch restarts the read from the beginning. This assumes that a block with the same ID and size still contains the same bytes. A partial OCSF offset also verifies the record before skipping previously emitted tuples.
 5. It reads the bytes at and after the stored position. Each range read is conditional on the ETag from step 3. If the blob changes during the read, it starts again from step 3.
 6. It emits each new record to Kafka, and stops before the closing `]}`, which is where the next block will go.
 7. The Kafka Event Hubs consumer commits notification offsets after the records are published. AMQP checkpoints and pull acknowledgments also wait for Connect to persist the corresponding source offsets.

@@ -1,55 +1,33 @@
 package com.github.boredengineer.kafka.connect.azure.flowlogs;
 
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
+import java.util.List;
 
-/** Fingerprints prefixes independently of how the bytes were split into range reads. */
+/** SHA-256 fingerprints for committed block metadata and individual OCSF source records. */
 final class BlobContentDigest {
-    private static final int CHUNK_BYTES = 4096;
     private static final HexFormat HEX = HexFormat.of();
 
-    private final MessageDigest sha256 = sha256();
-    private final byte[] tail = new byte[CHUNK_BYTES];
-    private byte[] chain = new byte[0];
-    private int tailSize;
+    private BlobContentDigest() {}
 
-    void update(byte[] bytes, int offset, int length) {
-        while (length > 0) {
-            int count = Math.min(length, tail.length - tailSize);
-            System.arraycopy(bytes, offset, tail, tailSize, count);
-            offset += count;
-            length -= count;
-            tailSize += count;
-            if (tailSize == tail.length) {
-                chain = hashTail();
-                tailSize = 0;
-            }
+    static String blocks(List<BlockInfo> blocks, int count) {
+        MessageDigest digest = sha256();
+        for (int i = 0; i < count; i++) {
+            BlockInfo block = blocks.get(i);
+            byte[] id = block.id().getBytes(StandardCharsets.UTF_8);
+            digest.update((id.length + ":").getBytes(StandardCharsets.US_ASCII));
+            digest.update(id);
+            digest.update(("=" + block.size() + "\n").getBytes(StandardCharsets.US_ASCII));
         }
-    }
-
-    String value() {
-        return HEX.formatHex(tailSize == 0 ? chain : hashTail());
-    }
-
-    BlobContentDigest copy() {
-        BlobContentDigest copy = new BlobContentDigest();
-        copy.chain = chain; // Full chunk hashes are immutable.
-        copy.tailSize = tailSize;
-        System.arraycopy(tail, 0, copy.tail, 0, tailSize);
-        return copy;
+        return HEX.formatHex(digest.digest());
     }
 
     static String hash(byte[] bytes, int offset, int length) {
         MessageDigest digest = sha256();
         digest.update(bytes, offset, length);
         return HEX.formatHex(digest.digest());
-    }
-
-    private byte[] hashTail() {
-        sha256.update(chain);
-        sha256.update(tail, 0, tailSize);
-        return sha256.digest();
     }
 
     private static MessageDigest sha256() {

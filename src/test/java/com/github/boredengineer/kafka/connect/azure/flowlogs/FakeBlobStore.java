@@ -18,6 +18,7 @@ final class FakeBlobStore implements BlobStore {
     volatile RuntimeException failure;
     volatile Runnable beforeRead = () -> {};
     volatile int reads;
+    volatile long downloadedBytes;
 
     /** Put Block List, returning the new size of the blob. */
     synchronized long commit(BlobRef blob, String... blocks) {
@@ -74,6 +75,7 @@ final class FakeBlobStore implements BlobStore {
         Blob blob = get(ref);
         if (!etag.equals("v" + blob.version)) throw new BlobChangedException("changed", null);
         reads++;
+        downloadedBytes += count;
         java.io.ByteArrayOutputStream all = new java.io.ByteArrayOutputStream();
         blob.blocks.forEach(b -> all.writeBytes(b.data));
         return Arrays.copyOfRange(all.toByteArray(), (int) offset, (int) Math.min(offset + count, all.size()));

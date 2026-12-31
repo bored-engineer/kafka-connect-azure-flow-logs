@@ -244,19 +244,20 @@ class FlowLogSourceTaskTest {
         event(URL, first);
         deliver(poll());
         restart();
-        long second = store.replaceWithSameBlockIds(BLOB, "{\"records\":[", record(2), "]}");
+        long second = store.commitRecords(BLOB, List.of(record(2)));
         assertEquals(first, second);
         event(URL, second);
         assertEquals(List.of(record(2)), values(poll()));
     }
 
     @Test
-    void readsChangedPrefixWhenBlobGrowsWithReusedBlockIdsAfterRestart() throws Exception {
+    void readsResizedBlockWhenBlobGrowsWithReusedBlockIdsAfterRestart() throws Exception {
         event(URL, store.commitRecords(BLOB, List.of(record(1))));
         deliver(poll());
         restart();
-        event(URL, store.replaceWithSameBlockIds(BLOB, "{\"records\":[", record(2), "," + record(3), "]}"));
-        assertEquals(List.of(record(2), record(3)), values(poll()));
+        String replacement = record(2).replace("\"n\":2", "\"n\":22");
+        event(URL, store.replaceWithSameBlockIds(BLOB, "{\"records\":[", replacement, "," + record(3), "]}"));
+        assertEquals(List.of(replacement, record(3)), values(poll()));
     }
 
     @Test
